@@ -22,6 +22,23 @@ the standard Gateway `Evaluate`, `Endorse`, `Submit`, `CommitStatus`, and
 is embedded in the orchestrator process. The external chaincode remains a
 separate CCAAS process.
 
+## Client binaries
+
+`bin/client` sends custom Query/Invoke requests to ProcessProposal.
+`bin/gateway_client` calls the official Go Gateway SDK for Evaluate, Endorse,
+Submit, and CommitStatus. Both entry points share configuration loading, input
+parsing, MSP signing, and TLS setup in `pkg/client`.
+
+The SDK commands preserve the protocol stages. Endorse writes the SDK's
+serialized prepared transaction to a file using an atomic replacement and
+owner-only permissions. Submit loads it in a separate process, checks the
+configured channel, transaction ID, and original enrollment identity, then lets
+the SDK sign the unchanged envelope payload and request ordering. It does not
+re-execute or implicitly wait for commit. CommitStatus constructs and signs a
+new status request through the SDK, so it also works for historical transactions
+without the prepared file or a local submission record. Binary responses remain
+raw for Evaluate and are included as base64 in Endorse/Submit JSON output.
+
 ## Gateway Evaluate
 
 Gateway `Evaluate` uses the official `fabric-protos-go-apiv2/gateway` messages.

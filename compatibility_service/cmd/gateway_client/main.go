@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+	"unicode/utf8"
+
+	client "compatibility_service/pkg/client"
+	gwclient "github.com/hyperledger/fabric-gateway/pkg/client"
+	gwhash "github.com/hyperledger/fabric-gateway/pkg/hash"
+	gwidentity "github.com/hyperledger/fabric-gateway/pkg/identity"
+	"github.com/hyperledger/fabric-protos-go-apiv2/common"
+	"github.com/hyperledger/fabric-protos-go-apiv2/gateway"
+	msp "github.com/hyperledger/fabric-protos-go-apiv2/msp"
+	"github.com/spf13/cobra"
+	"google.golang.org/protobuf/proto"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := newCommand().ExecuteContext(ctx); err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		os.Exit(1)
+	}
+}
+
+func newCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use: "gateway_client", Short: "Client for the four Fabric Gateway SDK transaction operations",
+		SilenceUsage: true, SilenceErrors: true,
+		CompletionOptions: cobra.CompletionOptions{DisableDefaultCmd: true},
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			timeout, _ := cmd.Flags().GetDuration("timeout")
+			if timeout <= 0 {
+				return fmt.Errorf("timeout must be positive")
+			}
+			return nil
+		},
+	}
+	cmd.PersistentFlags().StringP("config", "c", "", "Path to the existing client YAML configuration")
+	cmd.PersistentFlags().String("host", "", "Target orchestrator host:port")
+	cmd.PersistentFlags().Duration("timeout", 60*time.Second, "Deadline for this Gateway operation")
+	cmd.MarkPersistentFlagRequired("config") //nolint:errcheck
+	cmd.AddCommand(newInvocationCommand(false), newInvocationCommand(true), newSubmitCommand(), newCommitStatusCommand())
+	return cmd
+}
+
+// Evaluate and Endorse share proposal creation and signing through the official
+// SDK. An Endorse result is saved in the SDK's PreparedTransaction format.
+func newInvocationCommand(endorse bool) *cobra.Command {
+	operation, description := "evaluate", "Evaluate a proposal and print the raw chaincode result"
+	if endorse {
+		operation, description = "endorse", "Endorse a proposal and save its prepared transaction without submitting"
+	}
+	cmd := &cobra.Command{
+		Use: operation + ` '{"Function":"get","Args":["key"]}'`, Short: description, Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			_, input, transient, err := client.ParseTxArgs(args[0])
+			if err != nil {
+				return err
+			}
+			if len(input) == 0 || len(input[0]) == 0 {
+				return fmt.Errorf("function is required")
+			}
+			name, _ := cmd.Flags().GetString("name")
+			namespace, _ := cmd.Flags().GetString("namespace")
+			if name == "" || namespace == "" || strings.ContainsAny(name+namespace, ": \t\r\n") {
+				return fmt.Errorf("name and namespace must be separate, nonempty values without colons or whitespace")
+			}
+			targets, _ := cmd.Flags().GetStringSlice("target-orgs")
+			var output string
+			if endorse {
+				output, _ = cmd.Flags().GetString("output")
+				if strings.TrimSpace(output) == "" || output == "-" {
+					return fmt.Errorf("output must be a file path")
+				}
+			}
+			return withGateway(cmd, func(ctx context.Context, connection *gatewayConnection) error {
+				contract := connection.gateway.GetNetwork(connection.config.ChannelID).GetContract(name + ":" + namespace)
+				proposal, err := contract.NewProposal(string(input[0]), gwclient.WithBytesArguments(input[1:]...), gwclient.WithTransient(transient), gwclient.WithEndorsingOrganizations(targets...))
+				if err != nil {
+					return err
+				}
+				if !endorse {
+					result, err := proposal.EvaluateWithContext(ctx)
+					if err != nil {
+						return fmt.Errorf("Gateway Evaluate: %w", err)
+					}
+					_, err = cmd.OutOrStdout().Write(result)
+					return err
+				}
+				tx, err := proposal.EndorseWithContext(ctx)
+				if err != nil {
+					return fmt.Errorf("Gateway Endorse: %w", err)
+				}
+				data, err := tx.Bytes()
+				if err != nil {
+					return err
+				}
+				if err := savePreparedTransaction(output, data); err != nil {
+					return err
+				}
+				out := transactionResult(tx)
+				out.PreparedTransaction = output
+				return printJSON(cmd, out)
+			})
+		},
+	}
+	cmd.Flags().StringP("name", "n", "", "Committed chaincode name; execution uses its active definition")
+	cmd.Flags().String("namespace", "", "Fabric-X namespace")
+	cmd.Flags().StringSlice("target-orgs", nil, "Target organization MSP IDs")
+	cmd.MarkFlagRequired("name")      //nolint:errcheck
+	cmd.MarkFlagRequired("namespace") //nolint:errcheck
+	if endorse {
+		cmd.Flags().StringP("output", "o", "", "Output file for the SDK prepared transaction")
+		cmd.MarkFlagRequired("output") //nolint:errcheck
+	}
+	return cmd
+}
+
+func newSubmitCommand() *cobra.Command {
+	return &cobra.Command{
+		Use: "submit transaction.pb", Short: "Sign and submit a prepared transaction; return after ordering acknowledges it", Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			data, err := os.ReadFile(args[0])
+			if err != nil {
+				return fmt.Errorf("read prepared transaction: %w", err)
+			}
+			return withGateway(cmd, func(ctx context.Context, connection *gatewayConnection) error {
+				if err := validatePreparedTransaction(data, connection); err != nil {
+					return err
+				}
+				tx, err := connection.gateway.NewTransaction(data)
+				if err != nil {
+					return fmt.Errorf("load SDK prepared transaction: %w", err)
+				}
+				if _, err := tx.SubmitWithContext(ctx); err != nil {
+					return fmt.Errorf("Gateway Submit tx_id=%s (use commitstatus to check an uncertain outcome): %w", tx.TransactionID(), err)
+				}
+				out := transactionResult(tx)
+				out.Submitted = true
+				return printJSON(cmd, out)
+			})
+		},
+	}
+}
+
+func newCommitStatusCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use: "commitstatus --tx-id TRANSACTION_ID", Short: "Return the final status or wait until this request's deadline", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			txID, _ := cmd.Flags().GetString("tx-id")
+			if txID == "" || strings.TrimSpace(txID) != txID {
+				return fmt.Errorf("tx-id must be nonempty without surrounding whitespace")
+			}
+			return withGateway(cmd, func(ctx context.Context, connection *gatewayConnection) error {
+				creator, err := proto.Marshal(&msp.SerializedIdentity{Mspid: connection.identity.MspID(), IdBytes: []byte(connection.identity.Credentials())})
+				if err != nil {
+					return err
+				}
+				request, err := proto.Marshal(&gateway.CommitStatusRequest{ChannelId: connection.config.ChannelID, TransactionId: txID, Identity: creator})
+				if err != nil {
+					return err
+				}
+				data, err := proto.Marshal(&gateway.SignedCommitStatusRequest{Request: request})
+				if err != nil {
+					return err
+				}
+				commit, err := connection.gateway.NewCommit(data)
+				if err != nil {
+					return err
+				}
+				result, err := commit.StatusWithContext(ctx)
+				if err != nil {
+					return fmt.Errorf("Gateway CommitStatus tx_id=%s: %w", txID, err)
+				}
+				if err := printJSON(cmd, struct {
+					TxID           string `json:"tx_id"`
+					ValidationCode string `json:"validation_code"`
+					Successful     bool   `json:"successful"`
+					BlockNum       uint64 `json:"block_num"`
+				}{result.TransactionID, result.Code.String(), result.Successful, result.BlockNumber}); err != nil {
+					return err
+				}
+				if !result.Successful {
+					return fmt.Errorf("transaction %s failed validation: %s", txID, result.Code)
+				}
+				return nil
+			})
+		},
+	}
+	cmd.Flags().String("tx-id", "", "Transaction ID, including transactions submitted by other instances")
+	cmd.MarkFlagRequired("tx-id") //nolint:errcheck
+	return cmd
+}
+
+type gatewayConnection struct {
+	config      client.Config
+	gateway     *gwclient.Gateway
+	identity    *gwidentity.X509Identity
+	certificate *x509.Certificate
+}
+
+// Only the SDK binary imports the Gateway client library. Both binaries share
+// MSP signing and TLS setup through pkg/client.
+func withGateway(cmd *cobra.Command, run func(context.Context, *gatewayConnection) error) error {
+	path, _ := cmd.Flags().GetString("config")
+	host, _ := cmd.Flags().GetString("host")
+	cfg, err := client.LoadConfig(path, host)
+	if err != nil {
+		return err
+	}
+	transport, err := client.Connect(cfg)
+	if err != nil {
+		return err
+	}
+	defer transport.Close() //nolint:errcheck
+	creator, err := transport.Signer.Serialize()
+	if err != nil {
+		return err
+	}
+	serialized := &msp.SerializedIdentity{}
+	if err := proto.Unmarshal(creator, serialized); err != nil {
+		return err
+	}
+	cert, err := gwidentity.CertificateFromPEM(serialized.IdBytes)
+	if err != nil {
+		return err
+	}
+	id, err := gwidentity.NewX509Identity(serialized.Mspid, cert)
+	if err != nil {
+		return err
+	}
+	// The shared MSP signer hashes the original bytes internally; NONE avoids
+	// hashing twice while the SDK signs proposals, transactions and status requests.
+	gw, err := gwclient.Connect(id, gwclient.WithClientConnection(transport.Peer.Connection()), gwclient.WithHash(gwhash.NONE), gwclient.WithSign(transport.Signer.Sign))
+	if err != nil {
+		return err
+	}
+	defer gw.Close() //nolint:errcheck
+	timeout, _ := cmd.Flags().GetDuration("timeout")
+	ctx, cancel := context.WithTimeout(cmd.Context(), timeout)
+	defer cancel()
+	return run(ctx, &gatewayConnection{config: cfg, gateway: gw, identity: id, certificate: cert})
+}
+
+func validatePreparedTransaction(data []byte, connection *gatewayConnection) error {
+	prepared := &gateway.PreparedTransaction{}
+	if err := proto.Unmarshal(data, prepared); err != nil {
+		return fmt.Errorf("invalid SDK prepared transaction: %w", err)
+	}
+	if prepared.TransactionId == "" || prepared.Envelope == nil || len(prepared.Envelope.Payload) == 0 {
+		return fmt.Errorf("SDK prepared transaction is missing its transaction ID or envelope")
+	}
+	payload := &common.Payload{}
+	if err := proto.Unmarshal(prepared.Envelope.Payload, payload); err != nil {
+		return fmt.Errorf("invalid prepared payload: %w", err)
+	}
+	channel := &common.ChannelHeader{}
+	if err := proto.Unmarshal(payload.GetHeader().GetChannelHeader(), channel); err != nil {
+		return fmt.Errorf("invalid prepared channel header: %w", err)
+	}
+	if channel.Type != int32(common.HeaderType_ENDORSER_TRANSACTION) || channel.TxId != prepared.TransactionId {
+		return fmt.Errorf("prepared transaction header does not match its type or transaction ID")
+	}
+	if channel.ChannelId != connection.config.ChannelID {
+		return fmt.Errorf("prepared transaction channel %q does not match configured channel %q", channel.ChannelId, connection.config.ChannelID)
+	}
+	signature := &common.SignatureHeader{}
+	if err := proto.Unmarshal(payload.GetHeader().GetSignatureHeader(), signature); err != nil {
+		return fmt.Errorf("invalid prepared signature header: %w", err)
+	}
+	creator := &msp.SerializedIdentity{}
+	if err := proto.Unmarshal(signature.Creator, creator); err != nil {
+		return fmt.Errorf("invalid prepared creator: %w", err)
+	}
+	cert, err := gwidentity.CertificateFromPEM(creator.IdBytes)
+	if err != nil {
+		return fmt.Errorf("invalid prepared creator certificate: %w", err)
+	}
+	if creator.Mspid != connection.identity.MspID() || !bytes.Equal(cert.Raw, connection.certificate.Raw) {
+		return fmt.Errorf("prepared transaction belongs to a different client identity; use its original client's configuration")
+	}
+	return nil
+}
+
+type transactionOutput struct {
+	TxID                string `json:"tx_id"`
+	Submitted           bool   `json:"submitted"`
+	PreparedTransaction string `json:"prepared_transaction,omitempty"`
+	Payload             string `json:"payload,omitempty"`
+	PayloadBase64       string `json:"payload_base64,omitempty"`
+}
+
+func transactionResult(tx *gwclient.Transaction) transactionOutput {
+	out := transactionOutput{TxID: tx.TransactionID()}
+	if payload := tx.Result(); len(payload) > 0 {
+		out.PayloadBase64 = base64.StdEncoding.EncodeToString(payload)
+		if utf8.Valid(payload) {
+			out.Payload = string(payload)
+		}
+	}
+	return out
+}
+
+func printJSON(cmd *cobra.Command, value any) error {
+	encoder := json.NewEncoder(cmd.OutOrStdout())
+	encoder.SetIndent("", "  ")
+	return encoder.Encode(value)
+}
+
+func savePreparedTransaction(path string, data []byte) error {
+	if strings.TrimSpace(path) == "" || path == "-" {
+		return fmt.Errorf("output must be a file path")
+	}
+	file, err := os.CreateTemp(filepath.Dir(path), ".gateway-transaction-*")
+	if err != nil {
+		return fmt.Errorf("create prepared transaction: %w", err)
+	}
+	defer os.Remove(file.Name()) //nolint:errcheck
+	if _, err := file.Write(data); err != nil {
+		file.Close() //nolint:errcheck
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(file.Name(), path); err != nil {
+		return fmt.Errorf("save prepared transaction: %w", err)
+	}
+	return nil
+}

@@ -9,7 +9,8 @@ Use the root [README.md](../README.md) for the full end-to-end runbook.
 ## Binaries
 
 ```text
-cmd/client         custom invoke/query and Gateway SDK evaluate
+cmd/client         custom ProcessProposal query/invoke
+cmd/gateway_client official Go Gateway SDK evaluate/endorse/submit/commitstatus
 cmd/orchestrator   serves ProcessProposal, Gateway transaction/event APIs, and lifecycle APIs
 ```
 
@@ -17,6 +18,7 @@ Build:
 
 ```bash
 go build -o bin/client ./cmd/client
+go build -o bin/gateway_client ./cmd/gateway_client
 go build -o bin/orchestrator ./cmd/orchestrator
 ```
 
@@ -24,6 +26,7 @@ go build -o bin/orchestrator ./cmd/orchestrator
 
 ```text
 pkg/orchestrator   coordinates execution, lifecycle, policy, submit, finality
+pkg/client         shared CLI configuration, arguments, identity, and TLS setup
 pkg/helper         runs one chaincode execution and builds Fabric-X endorsement material
 pkg/shim           speaks Fabric CCAAS shim messages to the external chaincode
 pkg/lifecycle      package construction, install/approve/commit/query state and RPC service
@@ -53,11 +56,18 @@ through the Fabric-X Query Service and records local read/write effects in the
 execution context. Those effects are converted into Fabric-X endorsement
 material after chaincode returns.
 
-`client evaluate` reuses the existing client configuration and transaction JSON
+`gateway_client evaluate` reuses the existing client configuration and transaction JSON
 while calling the official Go Gateway SDK. It constructs contract name
 `<name>:<namespace>` from the usual flags, prints the raw chaincode response,
 and accepts `--target-orgs` for explicit organization selection. `Evaluate` and
 custom Query share execution logic in the existing Orchestrator files.
+`gateway_client endorse` writes an SDK `PreparedTransaction` to `--output`.
+`gateway_client submit transaction.pb` checks the original identity and channel,
+then lets the SDK sign and submit it without re-executing chaincode or waiting
+for finality. `gateway_client commitstatus --tx-id ID` uses an independently
+signed SDK status request; its reader can differ from the submitting client.
+All SDK commands support `--timeout` and use the existing client YAML format.
+The custom binary exposes only `query` and `invoke`.
 Gateway `Endorse` and custom Invoke also share their execution and endorsement
 stage. Endorse returns an unsigned prepared envelope understood by the SDK;
 Invoke continues into submission and finality. Gateway `Submit` verifies the

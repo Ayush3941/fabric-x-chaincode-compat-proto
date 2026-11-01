@@ -111,6 +111,7 @@ Run from the repository root:
 ```bash
 cd compatibility_service
 go build -o bin/client ./cmd/client
+go build -o bin/gateway_client ./cmd/gateway_client
 go build -o bin/orchestrator ./cmd/orchestrator
 cd ../sample_external_chaincode
 go build -o bin/sample-chaincode ./cmd/server
@@ -262,15 +263,53 @@ Run:
 
 Expected: empty output.
 
-To use the official Fabric Gateway SDK through the same client binary and
-configuration, run:
+Use the dedicated `gateway_client` binary for the official Fabric Gateway SDK.
+It accepts the existing client configuration and transaction JSON:
 
 ```bash
-./bin/client evaluate -c sampleconfig/client.yaml --namespace 1 -n sample '{"Function":"get","Args":["asset-multiorg-v3"]}'
-./bin/client evaluate -c sampleconfig/client.yaml --namespace 1 -n sample --target-orgs org-1 '{"Function":"get","Args":["asset-multiorg-v3"]}'
+./bin/gateway_client evaluate -c sampleconfig/client.yaml --namespace 1 -n sample '{"Function":"get","Args":["asset-multiorg-v3"]}'
+./bin/gateway_client evaluate -c sampleconfig/client.yaml --namespace 1 -n sample --target-orgs org-1 '{"Function":"get","Args":["asset-multiorg-v3"]}'
 ```
 
-The command uses Gateway contract name `sample:1` and returns the original
+The custom `bin/client` exposes `query` and `invoke` through ProcessProposal.
+The SDK binary exposes four separate operations:
+
+| Command | Behavior |
+|---|---|
+| `evaluate` | Execute a proposal and print the raw result without submission |
+| `endorse` | Execute and endorse, then save an unsigned SDK prepared transaction |
+| `submit` | Load that file, sign as its original client, and return an ordering acknowledgment |
+| `commitstatus` | Query or wait for a final outcome using the transaction ID |
+
+From `compatibility_service`, run the write stages separately:
+
+```bash
+mkdir -p ../runtime/compatibility_service/gateway-client
+
+./bin/gateway_client endorse -c sampleconfig/client.yaml --namespace 1 -n sample --output ../runtime/compatibility_service/gateway-client/tx.pb '{"Function":"put","Args":["asset-gateway-cli-demo","value-from-gateway"]}'
+
+./bin/gateway_client submit -c sampleconfig/client.yaml ../runtime/compatibility_service/gateway-client/tx.pb | tee ../runtime/compatibility_service/gateway-client/submission.json
+
+SDK_TX_ID=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["tx_id"])' < ../runtime/compatibility_service/gateway-client/submission.json)
+
+./bin/gateway_client commitstatus -c sampleconfig/client.yaml --tx-id "$SDK_TX_ID"
+```
+
+Endorsement leaves committed state unchanged. The file is the official SDK's
+serialized `PreparedTransaction`, saved with owner-only permissions. Submission
+uses the same enrollment identity and channel as endorsement, checks the file's
+identity/channel/transaction ID, and calls only the SDK submission stage. It
+does not endorse again or wait for finality. Keep the file and transaction ID if
+an acknowledgment is lost; use `commitstatus` to check the outcome. An explicit
+status request can use another authorized reader's configuration.
+
+`--host` overrides the configured endpoint. `--timeout` bounds each SDK command
+(default 60 seconds); a status timeout reports an unknown outcome. A known
+invalid transaction prints its validation code with `successful: false` and a
+nonzero exit code. `-n`, `--namespace`, and `--target-orgs` apply to Evaluate and
+Endorse; the active definition supplies the version.
+
+The SDK CLI constructs Gateway contract name `sample:1` and returns the original
 chaincode payload. In an application using the Go Gateway SDK:
 
 ```go

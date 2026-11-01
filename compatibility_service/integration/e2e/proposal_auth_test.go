@@ -144,7 +144,7 @@ func TestGatewayEvaluateSDK(t *testing.T) {
 		name: "gateway-evaluate", sampleChaincode: true, proposalPolicy: "OR('org-0.member')", requestWait: "60s", finality: "25s",
 		chaincodeDefinition: &lifecycle.ChaincodeDefinition{Name: name, Version: "descriptive-label", Sequence: 1},
 	})
-	if err := runBuild(h.root, h.compatDir, "go", "build", "-o", "bin/client", "./cmd/client"); err != nil {
+	if err := runBuild(h.root, h.compatDir, "go", "build", "-o", "bin/gateway_client", "./cmd/gateway_client"); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
@@ -312,9 +312,9 @@ func TestGatewayEvaluateSDK(t *testing.T) {
 	if _, err := forged.EvaluateWithContext(ctx); status.Code(err) != codes.Unauthenticated {
 		t.Fatalf("restart bypassed original proposal verification: %v", err)
 	}
-	// Generalized existing client command also uses the real Gateway SDK.
+	// The dedicated terminal client uses the real Gateway SDK.
 	input, _ := json.Marshal(map[string]any{"Function": "get", "Args": []string{key}})
-	cli := runInitCommand(t, ctx, h, "./bin/client", "evaluate", "-c", "sampleconfig/client.yaml", "--host", fmt.Sprintf("127.0.0.1:%d", ports[0]), "--namespace", namespace, "-n", name, "--target-orgs", "org-1", string(input))
+	cli := runInitCommand(t, ctx, h, "./bin/gateway_client", "evaluate", "-c", "sampleconfig/client.yaml", "--host", fmt.Sprintf("127.0.0.1:%d", ports[0]), "--namespace", namespace, "-n", name, "--target-orgs", "org-1", string(input))
 	if !bytes.Equal([]byte(cli), value) {
 		t.Fatalf("evaluate CLI changed binary output: %x", []byte(cli))
 	}
@@ -328,7 +328,7 @@ func TestGatewayEvaluateSDK(t *testing.T) {
 		"seed": committed, "binary_payload_base64": base64.StdEncoding.EncodeToString(value), "height_before_evaluations": before,
 		"height_after_evaluations": h.blockHeight(t), "local_and_remote_evaluation_passed": true,
 		"writes_and_events_discarded": true, "original_client_and_transient_preserved": true,
-		"authorization_errors_deadlines_and_routing_checked": true, "existing_client_evaluate_command_passed": true,
+		"authorization_errors_deadlines_and_routing_checked": true, "gateway_client_evaluate_command_passed": true,
 		"restarted_process_pids": restartedPIDs, "same_sdk_connection_reused_after_restart": true,
 		"definitions_recovered_after_restart": recoveredDefinitions, "installed_packages_empty_after_restart": true,
 		"post_restart_ccaas_resolution": "static resolver without legacy chaincode-service fallback",
