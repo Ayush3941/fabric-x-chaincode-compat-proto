@@ -217,6 +217,8 @@ func TestCompletedTransactionStatusDoesNotSubmitAgain(t *testing.T) {
 func TestSameTxIDDifferentRequestConflicts(t *testing.T) {
 	h := newHarness(t, harnessOptions{
 		name:        "same-txid-conflict",
+		org0Sleep:   "2s",
+		org1Sleep:   "2s",
 		requestWait: "45s",
 		finality:    "25s",
 	})
@@ -233,26 +235,46 @@ func TestSameTxIDDifferentRequestConflicts(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	first, err := h.invokeSigned(ctx, prop1)
-	if err != nil {
-		t.Fatalf("first invoke failed: %v", err)
-	}
-	if first.CommitStatus != "COMMITTED" {
-		t.Fatalf("first invoke status = %q", first.CommitStatus)
-	}
-	afterFirst := h.waitForHeight(t, first.BlockNum+1)
-	if afterFirst != before+1 {
-		t.Fatalf("expected first invoke to add one block, before=%d after=%d", before, afterFirst)
-	}
 
-	_, err = h.invokeSigned(ctx, prop2)
-	if err == nil {
-		t.Fatal("expected same tx id with different args to be rejected")
+	// Completed records are evicted. Exercise the conflict while the winning
+	// request is still pending, regardless of which concurrent caller wins.
+	type callResult struct {
+		response orchestrator.InvocationResponse
+		err      error
 	}
-	if !strings.Contains(err.Error(), "idempotency conflict") {
-		t.Fatalf("expected idempotency conflict, got: %v", err)
+	proposals := []*peer.SignedProposal{prop1, prop2}
+	results := make([]callResult, len(proposals))
+	var wg sync.WaitGroup
+	for i, proposal := range proposals {
+		wg.Add(1)
+		go func(index int, proposal *peer.SignedProposal) {
+			defer wg.Done()
+			results[index].response, results[index].err = h.invokeSigned(ctx, proposal)
+		}(i, proposal)
 	}
-	assertHeightUnchanged(t, h, afterFirst)
+	wg.Wait()
+
+	committed, conflicts := 0, 0
+	var blockNum uint64
+	for _, result := range results {
+		switch {
+		case result.err != nil && strings.Contains(result.err.Error(), "idempotency conflict"):
+			conflicts++
+		case result.err == nil && result.response.CommitStatus == "COMMITTED":
+			committed++
+			blockNum = result.response.BlockNum
+		default:
+			t.Fatalf("unexpected invoke result: %+v, error: %v", result.response, result.err)
+		}
+	}
+	if committed != 1 || conflicts != 1 {
+		t.Fatalf("expected one committed request and one pending conflict, got committed=%d conflicts=%d", committed, conflicts)
+	}
+	after := h.waitForHeight(t, blockNum+1)
+	if after != before+1 {
+		t.Fatalf("expected only the winning request to add a block, before=%d after=%d", before, after)
+	}
+	assertHeightUnchanged(t, h, after)
 }
 
 type harnessOptions struct {

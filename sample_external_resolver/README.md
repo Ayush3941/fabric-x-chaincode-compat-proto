@@ -8,6 +8,8 @@ provide the needed endpoint.
 
 ## Build
 
+Run this module's commands from `sample_external_resolver`.
+
 ```bash
 go build -o bin/sample-resolver ./cmd/server
 ```
@@ -27,7 +29,13 @@ pkill -f 'sample-resolver.*127.0.0.1:9300'
 ## Chaincode Resolution
 
 For `CC_resolution`, the resolver returns the org-local CCAAS endpoint and
-package ID:
+the requested sequence. Its default mapping is name `sample`, version `1.0`,
+with any sequence accepted. Use `-name`, `-version`, and `-sequence` to select
+another revision. After upgrading the definition, update `-version` before
+new Orchestrators use this resolver without an installed-package binding.
+
+Package IDs are optional: `-org0-package-id` and `-org1-package-id` supply them.
+For example, when those flags are set:
 
 ```json
 {

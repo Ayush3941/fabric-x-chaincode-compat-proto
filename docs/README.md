@@ -25,15 +25,17 @@ Committer sidecar   127.0.0.1:4001
 Query Service       127.0.0.1:7001
 ```
 
-Main scripts:
+Script reference (paths are relative to the repository root; follow the ordered
+workflow in the root runbook):
 
-```bash
+```text
 ./scripts/build-images.sh
 ./scripts/generate-artifacts.sh
 ./scripts/start-network.sh
 ./scripts/create-namespace.sh
 ./scripts/reset-ledger.sh
 ./scripts/stop-network.sh
+./scripts/clean.sh
 ```
 
 `scripts/create-namespace.sh` uses the generated `bin/fxconfig` tool and writes
@@ -103,11 +105,17 @@ The low-level Fabric-X smoke client bypasses chaincode and submits an
 ./scripts/smoke.sh
 ```
 
-To test an MVCC read/write update after an initial write:
+To test an MVCC read/write update, first create a new key and note the printed
+row version (`0` for its first write):
 
 ```bash
-go run ./cmd/rws-smoke --wait --query --key asset2 --value updated --read-version 0
+SMOKE_KEY="smoke-update-$(date +%s)"
+KEY="$SMOKE_KEY" VALUE=initial ./scripts/smoke.sh
+go run ./cmd/rws-smoke --wait --query --key "$SMOKE_KEY" --value updated --read-version 0
 ```
+
+The update must use the key's current version, rather than a block height. Reusing
+an old version deliberately produces an MVCC conflict.
 
 `cmd/block-dump` reads committed blocks through the committer sidecar block
 query path on port `4001`.

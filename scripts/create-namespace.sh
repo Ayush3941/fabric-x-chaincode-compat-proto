@@ -78,6 +78,13 @@ create_namespace() {
     --config="${FXCONFIG_ORG0}" </dev/null 2>&1)"
   SUBMIT_STATUS=$?
   set -e
+  # Ledger replay can restore the namespace after the initial lookup. Only
+  # accept this race after checking the committed state.
+  if grep -q "Transaction status: ABORTED_MVCC_CONFLICT" <<<"${SUBMIT_OUTPUT}" &&
+    namespace_exists "${namespace}"; then
+    echo "Namespace ${namespace} already exists after a concurrent state update; skipping"
+    return
+  fi
   echo "${SUBMIT_OUTPUT}"
   if [ "${SUBMIT_STATUS}" -ne 0 ]; then
     echo "ERROR: namespace ${namespace} transaction submission failed" >&2

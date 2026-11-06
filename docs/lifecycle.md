@@ -181,7 +181,9 @@ which concrete orchestrator instance should answer for each MSP.
 ## Commit
 
 Commit verifies readiness and writes a lifecycle marker as a real Fabric-X
-transaction in lifecycle namespace `0`.
+transaction in the configured `lifecycle-namespace` (default `0`). Creating that
+namespace and configuring its endorsement policy remain separate Fabric-X setup
+operations, as shown in the root runbook.
 
 The shared committed definition stores:
 
@@ -258,6 +260,10 @@ versions alongside it.
 That allows a new orchestrator instance for the same org to start later and
 answer `querycommitted` without copying memory from another orchestrator.
 
+The CLI's `committed_at` is the local store's activation or reload time, so it can
+differ between instances. Use the lifecycle receipt's transaction ID and block
+number to locate the actual ledger commitment.
+
 ## Init Gate
 
 If a definition is committed with `--init-required`, normal invoke/query is
@@ -290,5 +296,5 @@ therefore submitted but rejected by native validation, and the definition stays
 uninitialized. The sample `Init()` initializes a key with the supplied value.
 
 These are sequential lifecycle checks. An atomic ledger guard against concurrent
-initialization across Orchestrators is not implemented. Recovery when the
-separate initialized-marker transaction times out also remains outstanding.
+initialization across Orchestrators is not implemented. A missed initialized-marker
+notification is handled by the lazy [finality recovery](#finality-recovery) above.

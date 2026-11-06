@@ -14,6 +14,8 @@ for the upstream revision and API limitations.
 
 ## Build
 
+Run this module's commands from `sample_external_chaincode`.
+
 ```bash
 go build -o bin/sample-chaincode ./cmd/server
 go build -o bin/asset-transfer-chaincode ./cmd/asset-transfer-server

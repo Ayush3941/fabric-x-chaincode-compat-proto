@@ -93,6 +93,11 @@ Response:
 The compatibility layer tries candidates in order. If the first endpoint fails,
 it tries the next endpoint for the same MSP.
 
+This fallback applies to endorsement and targeted evaluation. Lifecycle
+coordination selects one instance per remote MSP; its instance-local approvals
+are not replicated among candidates. Keep lifecycle routing pointed at the
+instance holding that organization's approval.
+
 An endpoint returning an endorsement does not necessarily finish collection.
 The Orchestrator validates the actual signing certificate and namespace
 signature, then checks whether the collected distinct identities satisfy the

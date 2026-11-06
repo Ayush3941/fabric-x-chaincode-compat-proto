@@ -1,11 +1,13 @@
 # Fabric-X Chaincode Compatibility Prototype
 
-This repository runs unchanged Go Fabric chaincode as an external chaincode
-service and commits the resulting state change through Fabric-X.
+This repository runs Go Fabric chaincode using supported shim APIs as an external
+chaincode service, preserving its business logic and committing state changes
+through Fabric-X.
 
-The default demo starts two application organizations, installs one chaincode
-definition, collects endorsements from both organizations, submits one Fabric-X
-transaction, waits for finality, and dumps the committed block.
+The default demo starts two application organizations, installs and initializes
+a chaincode definition, and collects endorsements from both organizations.
+It submits through the custom client and Go Gateway SDK, waits for finality,
+and dumps their committed blocks.
 
 ```text
 client
@@ -25,7 +27,7 @@ inspected with `bin/block-dump`.
 - Policy-aware selection of distinct signing identities and signature verification before submission
 - Two-organization endorsement for namespace `1`
 - Original client proposal signature/MSP verification and invocation permissions
-- Fabric Gateway SDK Evaluate, Endorse, Submit, CommitStatus, and ChaincodeEvents using `<name>:<namespace>` routing
+- Go Fabric Gateway SDK Evaluate, Endorse, Submit, CommitStatus, and ChaincodeEvents using `<name>:<namespace>` routing
 - Lifecycle folder-based install, approve, readiness, commit, query, and init gate
 - Lifecycle commit markers written as Fabric-X transactions
 - Committed lifecycle definitions reloaded from the ledger after restart
@@ -40,6 +42,11 @@ inspected with `bin/block-dump`.
 - `shim.Success`, `shim.Error`, `shim.OK`, `shim.ERROR`
 - Named chaincode event through `SetEvent`
 - Fabric Samples Asset Transfer Basic through the Fabric Contract API and CCAAS
+
+Range, rich, and history queries, private data, key-level endorsement, and
+chaincode-to-chaincode invocation are outside the current implementation. The
+CCaaS connector currently uses unencrypted local connections; client, resolver,
+and inter-Orchestrator connections in the demo use mTLS.
 
 ## Layout
 
@@ -62,23 +69,34 @@ bin/                         generated Fabric-X tools, ignored
 
 ## Requirements
 
+The commands below use Bash on Linux with standard Unix tools (`awk`, `sed`,
+`tar`, and `pkill`). Install these prerequisites and make sure your user can run
+`docker ps` without `sudo`:
+
 ```text
-docker
-go
+docker with the Compose plugin and a running daemon
+go 1.26.8 or later
 git
 make
 nc
 openssl
+python3
+bash
 ```
 
 By default, `scripts/build-images.sh` clones pinned Fabric-X sources into
 `third_party/.build`. Set `USE_LOCAL_REPOS=1` only when using sibling local
 checkouts.
 
+The first build downloads dependencies and compiles the tools and both Docker
+images, so it can take several minutes. Ledger resets reuse these built tools
+and images.
+
 The default local Docker images are
 `hyperledger/arma-4p1s:v1.0.3-project` and
 `hyperledger/committer-test-node:v1.0.4-project`, matching the pinned Orderer
-and Committer releases. The versions are visible in `docker ps`; `-project`
+and Committer releases. The `cryptogen`, `configtxgen`, and `fxconfig` tools are
+built from Fabric-X `v1.0.1`. The image versions are visible in `docker ps`; `-project`
 identifies locally built images. If you override the source refs, also set
 `ORDERER_IMAGE` and `COMMITTER_IMAGE` to matching image tags when building and
 starting the network.
@@ -102,7 +120,15 @@ namespace 1: AND('org-0.member','org-1.member')
 namespace 2: threshold policy bound to the org0 client certificate
 ```
 
-If the namespaces already exist, the script skips them.
+If the namespaces already exist, the script skips them. It also rechecks after
+a confirmed MVCC conflict during ledger replay, and proceeds only when that
+namespace is present in committed state.
+
+Each new namespace reports `Transaction status: COMMITTED` and
+`Namespace N is ready`. The upstream `fxconfig` client can also log a notification
+stream's `context canceled` during shutdown after confirming commitment; the
+script checks the submission exit code and committed status before reporting
+success.
 
 ## 2. Build Binaries
 
@@ -192,18 +218,19 @@ Useful ports:
 
 ## 4. Install, Approve, Commit
 
-Run from `compatibility_service` in Terminal 6. Install directly from the CCAAS
-metadata directory; no separate package file is needed.
+Open Terminal 6 at the repository root. Install directly from the CCAAS metadata
+directory; no separate package file is needed. Keep this terminal in
+`compatibility_service` for the following client commands.
 
 ```bash
 export FABRIC_LOGGING_SPEC=error
-cd /home/kali/Desktop/LFX/Project/compatibility_service
+cd compatibility_service
 
 ./bin/orchestrator lifecycle install -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 --path ../sample_external_chaincode/cc_go/org0_sample --label org0_sample_1
 ./bin/orchestrator lifecycle install -c sampleconfig/admin-org1.yaml --host 127.0.0.1:9202 --path ../sample_external_chaincode/cc_go/org1_sample --label org1_sample_1
 
-ORG0_PKG=$(./bin/orchestrator lifecycle queryinstalled -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 | awk -F= '/^package_id=org0_sample_1:/{print $2; exit}')
-ORG1_PKG=$(./bin/orchestrator lifecycle queryinstalled -c sampleconfig/admin-org1.yaml --host 127.0.0.1:9202 | awk -F= '/^package_id=org1_sample_1:/{print $2; exit}')
+ORG0_PKG=$(./bin/orchestrator lifecycle queryinstalled -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 | awk -F= '/^package_id=org0_sample_1:/{print $2}')
+ORG1_PKG=$(./bin/orchestrator lifecycle queryinstalled -c sampleconfig/admin-org1.yaml --host 127.0.0.1:9202 | awk -F= '/^package_id=org1_sample_1:/{print $2}')
 
 ./bin/orchestrator lifecycle approveformyorg -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 -n sample -v 1.0 --sequence 1 --package-id "$ORG0_PKG" --init-required
 ./bin/orchestrator lifecycle approveformyorg -c sampleconfig/admin-org1.yaml --host 127.0.0.1:9202 -n sample -v 1.0 --sequence 1 --package-id "$ORG1_PKG" --init-required
@@ -218,6 +245,11 @@ ORG1_PKG=$(./bin/orchestrator lifecycle queryinstalled -c sampleconfig/admin-org
 
 ./bin/client invoke -c sampleconfig/client.yaml --namespace 1 -n sample --is-init '{"Function":"initialize","Args":["asset-init-demo","value-init-demo"]}'
 ```
+
+This sequence assumes a fresh ledger. If `sample` is already committed, continue
+with invocation or use the upgrade example below. Repeating sequence `1` is not
+a new deployment. Installed packages and approvals are held in each running
+Orchestrator; restarting it clears that local information.
 
 ## 5. Invoke Compat-v3
 
@@ -270,6 +302,11 @@ It accepts the existing client configuration and transaction JSON:
 ./bin/gateway_client evaluate -c sampleconfig/client.yaml --namespace 1 -n sample '{"Function":"get","Args":["asset-multiorg-v3"]}'
 ./bin/gateway_client evaluate -c sampleconfig/client.yaml --namespace 1 -n sample --target-orgs org-1 '{"Function":"get","Args":["asset-multiorg-v3"]}'
 ```
+
+The Go SDK is covered by the integration suite. Node and Java SDK interoperability
+are outside the current verification scope. Fabric peer Deliver APIs for block
+and private-data events are not exposed; chaincode events use Gateway's separate
+`ChaincodeEvents` subscription below.
 
 The custom `bin/client` exposes `query` and `invoke` through ProcessProposal.
 The SDK binary exposes four separate operations:
@@ -389,9 +426,11 @@ namespace alone cannot identify the emitting chaincode. See
 
 ## 7. Inspect The Block
 
-Run from the repository root:
+Use a separate terminal at the repository root, leaving Terminal 6 in
+`compatibility_service`:
 
 ```bash
+export FABRIC_LOGGING_SPEC=error
 txid=$(python3 -c 'import json; print(json.load(open("runtime/compatibility_service/compatv3-result.json"))["tx_id"])')
 ./bin/block-dump -artifacts ./artifacts -txid "$txid"
 ```
@@ -409,11 +448,23 @@ read_write key="asset-multiorg-v3" value="value-multiorg-v3"
 read_write key="asset-multiorg-v3-delete" value=<nil>
 ```
 
+Inspect the Gateway CLI transaction from the same root terminal:
+
+```bash
+sdk_txid=$(python3 -c 'import json; print(json.load(open("runtime/compatibility_service/gateway-client/submission.json"))["tx_id"])')
+./bin/block-dump -artifacts ./artifacts -txid "$sdk_txid"
+```
+
+It also has both organization signatures and contains the write
+`asset-gateway-cli-demo` = `value-from-gateway`.
+
 ## Optional: Upgrade The Compat-v3 Definition
 
 Keep the same chaincode name and application namespace. After the sequence-1
 workflow above, approve and commit sequence `2` with version `2.0`. This example
 reuses the installed runtimes and does not require initialization again:
+
+Run from `compatibility_service` in Terminal 6:
 
 ```bash
 ./bin/orchestrator lifecycle approveformyorg -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 -n sample -v 2.0 --sequence 2 --package-id "$ORG0_PKG"
@@ -431,6 +482,11 @@ and then updates it. Inspect the new block using step 7. Client calls do not nee
 a version flag. The next definition update uses sequence `3`, regardless of its
 version label. See [lifecycle metadata migration](docs/lifecycle.md#commit) when
 upgrading a ledger created with the earlier `name:version` prototype.
+
+The sample resolver defaults to version `1.0`. Existing approved package
+bindings keep these Orchestrators working after this upgrade. Before starting
+a fresh Orchestrator that needs dynamic chaincode resolution, restart the
+resolver with `-version 2.0`, as described in the candidate-routing example.
 
 ## Optional: Fabric Samples Asset Transfer
 
@@ -505,10 +561,11 @@ Both invoke results must show `submitted: true` and
 `commit_status: "COMMITTED"`. `TransferAsset` returns the previous owner,
 `Alice`; the final query through org1 must show `"Owner":"Bob"`.
 
-Inspect and save the actual transfer block from the repository root:
+Inspect and save the actual transfer block in a separate terminal at the
+repository root:
 
 ```bash
-cd ..
+export FABRIC_LOGGING_SPEC=error
 txid=$(python3 -c 'import json; print(json.load(open("runtime/compatibility_service/asset-transfer/transfer-result.json"))["tx_id"])')
 ./bin/block-dump -artifacts ./artifacts -txid "$txid" | tee runtime/compatibility_service/asset-transfer/transfer-block.txt
 ./bin/block-dump -artifacts ./artifacts -txid "$txid" -raw-json | sed '1d' > runtime/compatibility_service/asset-transfer/transfer-block.json
@@ -530,15 +587,20 @@ upgrade requires the current sequence plus one, even when the version changes.
 
 ## Optional: Init-Required Lifecycle
 
+This example creates a separate logical definition, `sample-init`, using the
+existing sample runtimes and installed packages.
+
 Use `--init-required` to block normal invoke/query until one init transaction
 commits and its initialized marker is confirmed. `--is-init` calls the actual
 chaincode `Init()` entry point. The sample's `Init()` accepts `initialize` with a
 key and value to store. The current Fabric-X Committer requires at least one
 write in each transaction namespace, so a no-op `Init()` cannot commit.
 
+Run from `compatibility_service` in Terminal 6:
+
 ```bash
-ORG0_PKG=$(./bin/orchestrator lifecycle queryinstalled -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 | awk -F= '/^package_id=org0_sample_1:/{print $2; exit}')
-ORG1_PKG=$(./bin/orchestrator lifecycle queryinstalled -c sampleconfig/admin-org1.yaml --host 127.0.0.1:9202 | awk -F= '/^package_id=org1_sample_1:/{print $2; exit}')
+ORG0_PKG=$(./bin/orchestrator lifecycle queryinstalled -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 | awk -F= '/^package_id=org0_sample_1:/{print $2}')
+ORG1_PKG=$(./bin/orchestrator lifecycle queryinstalled -c sampleconfig/admin-org1.yaml --host 127.0.0.1:9202 | awk -F= '/^package_id=org1_sample_1:/{print $2}')
 ./bin/orchestrator lifecycle approveformyorg -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 -n sample-init -v 1.0 --sequence 1 --package-id "$ORG0_PKG" --init-required
 ./bin/orchestrator lifecycle approveformyorg -c sampleconfig/admin-org1.yaml --host 127.0.0.1:9202 -n sample-init -v 1.0 --sequence 1 --package-id "$ORG1_PKG" --init-required
 ./bin/orchestrator lifecycle checkcommitreadiness -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 -n sample-init -v 1.0 --sequence 1 --init-required
@@ -549,26 +611,28 @@ ORG1_PKG=$(./bin/orchestrator lifecycle queryinstalled -c sampleconfig/admin-org
 
 ## Optional: Multi-Orchestrator Candidate Routing
 
-Start a second org0 orchestrator:
+Start a second org0 orchestrator in a new terminal at the repository root:
 
 ```bash
 cd compatibility_service
 ./bin/orchestrator -c sampleconfig/orchestrator0B.yaml --log-level info:grpc=error
 ```
 
-Restart the sample resolver with org0 candidates in priority order:
+In another terminal at the repository root, restart the sample resolver with
+org0 candidates in priority order. Set `SAMPLE_VERSION=2.0` if you ran the
+upgrade example; a fresh Orchestrator needs resolution for the active version.
 
 ```bash
 cd sample_external_resolver
+SAMPLE_VERSION=1.0
 pkill -f 'sample-resolver.*127.0.0.1:9300' || true
-./bin/sample-resolver -listen 127.0.0.1:9300 -tls-mode mtls -tls-cert ../artifacts/peerOrganizations/peer-org-0/peers/helper.peer-org-0/tls/server.crt -tls-key ../artifacts/peerOrganizations/peer-org-0/peers/helper.peer-org-0/tls/server.key -client-ca ../artifacts/peerOrganizations/peer-org-0/tlsca/tlsca.peer-org-0-cert.pem,../artifacts/peerOrganizations/peer-org-1/tlsca/tlsca.peer-org-1-cert.pem -org0-orchestrator 127.0.0.1:9103,127.0.0.1:9102
+./bin/sample-resolver -listen 127.0.0.1:9300 -tls-mode mtls -tls-cert ../artifacts/peerOrganizations/peer-org-0/peers/helper.peer-org-0/tls/server.crt -tls-key ../artifacts/peerOrganizations/peer-org-0/peers/helper.peer-org-0/tls/server.key -client-ca ../artifacts/peerOrganizations/peer-org-0/tlsca/tlsca.peer-org-0-cert.pem,../artifacts/peerOrganizations/peer-org-1/tlsca/tlsca.peer-org-1-cert.pem -version "$SAMPLE_VERSION" -org0-orchestrator 127.0.0.1:9103,127.0.0.1:9102
 ```
 
-Invoke through org1 so the org1 orchestrator asks the resolver for org0
-candidates:
+Invoke through org1 from `compatibility_service` in Terminal 6 so the org1
+orchestrator asks the resolver for org0 candidates:
 
 ```bash
-cd compatibility_service
 ./bin/client invoke -c sampleconfig/client-org1.yaml --namespace 1 -n sample '{"Function":"compat-v3","Args":["asset-org1-route","value-org1-route","asset-org1-route-delete"]}'
 ```
 
@@ -587,26 +651,32 @@ prints the client JSON response.
 Useful lines:
 
 ```text
-[orchestrator] ProcessProposal -> tx=... namespace=1 chaincode=sample version=1.0 fn=compat-v3
+[orchestrator] ProcessProposal -> tx=... client proposal authenticated msp=org-0 chaincode=sample namespace=1 operation=invoke
+[helper] ProcessProposal -> tx=... helper proposal received channel=channelqc4 namespace=1 version=1.0 fn=compat-v3
 [shim] Execute -> tx=... ccaas connect endpoint=127.0.0.1:9999
 [helper] ProcessProposal -> tx=... chaincode execution completed status=200
-[orchestrator] submitAndWaitFinality -> tx=... finality status=COMMITTED block=...
+[orchestrator] recordFinality -> tx=... finality status=COMMITTED block=...
 ```
 
 ## Tests
 
+Run these commands from `compatibility_service` (Terminal 6). The full integration
+suite includes the individual examples below; run those individually when
+investigating a specific feature. Keep the Fabric-X containers running and avoid
+other submissions while tests check block counts. The full suite builds its own
+test binaries and exercises real finality timeouts, so allow several minutes,
+especially with an empty project build cache.
+
 Run unit tests:
 
 ```bash
-cd compatibility_service
-go test ./pkg/helper ./pkg/lifecycle ./pkg/orchestrator ./pkg/shim
+go test ./pkg/... ./cmd/...
 ```
 
 Run real-network integration tests after setup:
 
 ```bash
-cd compatibility_service
-go test -tags=e2e ./integration/e2e -count=1 -v
+go test -tags=e2e ./integration/e2e -count=1 -timeout=30m -v
 ```
 
 To run the sample `compat-v3` lifecycle upgrade simulation on its own:
@@ -655,7 +725,7 @@ go test -tags=e2e ./integration/e2e -run '^TestGatewaySubmitSDK$' -count=1 -v
 This test endorses through org0, restarts org1, stops both CCaaS services, and
 submits the prepared transaction through org1. It checks actual commitment with
 the Fabric-X Query Service, compares the signed native bytes with the block,
-and verifies that retries submit only once. Reports and protobuf evidence are
+and verifies that retries while pending submit only once. Reports and protobuf evidence are
 saved under `runtime/compatibility_service/gateway-submit/`.
 
 To verify SDK commit status before submission, after finality, and through a
@@ -687,9 +757,13 @@ the running Fabric-X network. To verify original-client authentication and
 produce one committed transaction:
 
 ```bash
-cd compatibility_service
 go test -tags=e2e ./integration/e2e -run '^TestClientProposalAuthentication$' -count=1 -v
-cd ..
+```
+
+Inspect its result in the separate repository-root terminal:
+
+```bash
+export FABRIC_LOGGING_SPEC=error
 txid=$(python3 -c 'import json; print(json.load(open("runtime/compatibility_service/e2e/proposal-auth-result.json"))["tx_id"])')
 ./bin/block-dump -artifacts ./artifacts -txid "$txid"
 ```
@@ -704,7 +778,6 @@ after trying a duplicate-certificate instance. It also checks that existing
 Orchestrators sign using the updated namespace policy version:
 
 ```bash
-cd compatibility_service
 go test -tags=e2e ./integration/e2e -run '^TestDistinctSameOrgEndorsementsAndPolicyUpdate$' -count=1 -v
 ```
 
@@ -719,14 +792,19 @@ Docker-owned files under `storage/` can interfere with package discovery.
 Run from the repository root:
 
 ```bash
+pkill -f 'sample-chaincode' || true
+pkill -f 'asset-transfer-chaincode' || true
+pkill -f '/bin/orchestrator' || true
+pkill -f '/bin/sample-resolver' || true
 ./scripts/stop-network.sh
-pkill -f 'sample-chaincode'
-pkill -f 'asset-transfer-chaincode'
-pkill -f '/bin/orchestrator'
-pkill -f '/bin/sample-resolver'
 ```
 
-Reset only ledger and orderer storage:
+Stop the host services above before resetting the ledger, regenerating crypto,
+or cleaning up. The network scripts manage Docker containers; they do not stop
+the host services. A running Orchestrator retains lifecycle state from the old
+ledger until restarted.
+
+To reset ledger and orderer storage while preserving the generated crypto:
 
 ```bash
 ./scripts/reset-ledger.sh
@@ -734,11 +812,19 @@ Reset only ledger and orderer storage:
 ./scripts/create-namespace.sh
 ```
 
-Full cleanup:
+Then repeat steps 3–6 with fresh service processes and sequence `1` approvals.
+The old client output files are only records of the previous run.
+
+For full cleanup, after stopping the host services:
 
 ```bash
 ./scripts/clean.sh
 ```
+
+This removes generated crypto/config, all project binaries, runtime files,
+installed-package archives from earlier runs, orderer storage, pinned-source
+build checkouts, and project build caches. Start again at step 1. Docker images
+and Go's shared dependency downloads remain available to other projects.
 
 ## Development Notes
 

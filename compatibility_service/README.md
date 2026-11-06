@@ -16,6 +16,8 @@ cmd/orchestrator   serves ProcessProposal, Gateway transaction/event APIs, and l
 
 Build:
 
+Run this module's commands from `compatibility_service`.
+
 ```bash
 go build -o bin/client ./cmd/client
 go build -o bin/gateway_client ./cmd/gateway_client
@@ -27,6 +29,7 @@ go build -o bin/orchestrator ./cmd/orchestrator
 ```text
 pkg/orchestrator   coordinates execution, lifecycle, policy, submit, finality
 pkg/client         shared CLI configuration, arguments, identity, and TLS setup
+pkg/auth           shared enrollment MSP verification and policy evaluation
 pkg/helper         runs one chaincode execution and builds Fabric-X endorsement material
 pkg/shim           speaks Fabric CCAAS shim messages to the external chaincode
 pkg/lifecycle      package construction, install/approve/commit/query state and RPC service
@@ -184,8 +187,8 @@ signatures. See [lifecycle permissions](../docs/lifecycle.md#authentication-and-
 ## Tests
 
 ```bash
-go test ./pkg/lifecycle ./pkg/orchestrator ./pkg/shim
-go test -tags=e2e ./integration/e2e -count=1 -v
+go test ./pkg/... ./cmd/...
+go test -tags=e2e ./integration/e2e -count=1 -timeout=30m -v
 ```
 
 Run the e2e tests after the Fabric-X network is up. The test harness starts its
