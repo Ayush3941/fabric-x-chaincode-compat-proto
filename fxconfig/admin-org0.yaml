@@ -1,0 +1,42 @@
+# fxconfig administrator configuration for org-0.
+# Used by scripts/create-namespace.sh for namespace setup.
+#
+# Paths are relative to the repository root; run bin/fxconfig from there.
+
+msp:
+  localMspID: org-0
+  configPath: artifacts/peerOrganizations/peer-org-0/users/Admin@peer-org-0/msp
+
+# Parent TLS configuration inherited by all services unless overridden.
+# Uses the helper TLS identity for mTLS connections.
+tls:
+  enabled: true
+  clientCert: artifacts/peerOrganizations/peer-org-0/peers/helper.peer-org-0/tls/server.crt
+  clientKey: artifacts/peerOrganizations/peer-org-0/peers/helper.peer-org-0/tls/server.key
+  rootCerts:
+    - artifacts/ordererOrganizations/orderer-org-1/msp/tlscacerts/tlsca.orderer-org-1-cert.pem
+    - artifacts/ordererOrganizations/orderer-org-2/msp/tlscacerts/tlsca.orderer-org-2-cert.pem
+    - artifacts/ordererOrganizations/orderer-org-3/msp/tlscacerts/tlsca.orderer-org-3-cert.pem
+    - artifacts/ordererOrganizations/orderer-org-4/msp/tlscacerts/tlsca.orderer-org-4-cert.pem
+
+orderer:
+  address: 127.0.0.1:6022
+  channel: channelqc4
+  connectionTimeout: 30s
+
+queries:
+  address: 127.0.0.1:7001
+  connectionTimeout: 20s
+  tls:
+    rootCerts:
+      - artifacts/peerOrganizations/peer-org-0/msp/tlscacerts/tlsca.peer-org-0-cert.pem
+
+notifications:
+  address: 127.0.0.1:4001
+  connectionTimeout: 15s
+  # A fresh committer may still be initializing database tables when the first
+  # namespace transaction is submitted.
+  waitingTimeout: 120s
+  tls:
+    rootCerts:
+      - artifacts/peerOrganizations/peer-org-0/msp/tlscacerts/tlsca.peer-org-0-cert.pem

@@ -7,6 +7,9 @@ invoke, query, and block dump.
 This directory is for implementation notes that do not belong in the main
 runbook.
 
+For the implemented V3 capabilities, source references, verification evidence,
+and current boundaries, read the [V3 feature report](v3-feature-report.md).
+
 ## Topics
 
 ```text

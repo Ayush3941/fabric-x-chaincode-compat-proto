@@ -155,7 +155,7 @@ Application: &ApplicationDefaults
   Policies:
     LifecycleEndorsement:
       Type: ImplicitMeta
-      Rule: MAJORITY Endorsement
+      Rule: MAJORITY Admins
     SnapshotEndorsement:
       Type: ImplicitMeta
       Rule: MAJORITY Endorsement

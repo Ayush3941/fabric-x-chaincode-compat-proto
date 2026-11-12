@@ -195,16 +195,9 @@ func namespacePolicyDeployer(t *testing.T, h *e2eHarness, dir string) func(strin
 	if _, err := os.Stat(binary); err != nil {
 		t.Fatal("bin/fxconfig is missing; build the Fabric-X tools using the root README")
 	}
-	configs := make([]string, 2)
-	for org := range configs {
-		template, err := os.ReadFile(filepath.Join(h.root, "fxconfig", fmt.Sprintf("peer-org-%d.yaml", org)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		configs[org] = filepath.Join(dir, fmt.Sprintf("fxconfig-org%d.yaml", org))
-		if err := os.WriteFile(configs[org], []byte(strings.ReplaceAll(string(template), "ARTIFACTS_DIR", h.artifact())), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	configs := []string{
+		filepath.Join(h.root, "fxconfig", "admin-org0.yaml"),
+		filepath.Join(h.root, "fxconfig", "admin-org1.yaml"),
 	}
 	return func(operation, policy string) {
 		t.Helper()

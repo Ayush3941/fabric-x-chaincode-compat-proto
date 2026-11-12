@@ -271,10 +271,12 @@ blocked until initialization commits and its initialized lifecycle marker is
 confirmed. Initialization requires a committed, init-required definition that
 has not already been marked initialized.
 
-The client includes `--is-init` in the signed proposal's
+Both custom `invoke --is-init` and Gateway `endorse --is-init` set the signed proposal's
 `ChaincodeInput.IsInit` field. Every participating Orchestrator reads that signed
 field independently. The legacy `x-compat-is-init` metadata can only assert the
 same value; conflicting or invalid metadata is rejected before execution.
+The Gateway CLI sets this field before SDK signing, then uses the ordinary
+Submit and CommitStatus stages. Endorsement alone does not initialize a definition.
 
 The helper carries the flag into the CCaaS shim bridge. Initialization sends
 `ChaincodeMessage_INIT` to call Go chaincode's `Init()` method; ordinary requests

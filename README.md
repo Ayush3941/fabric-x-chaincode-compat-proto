@@ -120,6 +120,20 @@ namespace 1: AND('org-0.member','org-1.member')
 namespace 2: threshold policy bound to the org0 client certificate
 ```
 
+Namespace setup uses the administrator signing identities from
+[`fxconfig/admin-org0.yaml`](fxconfig/admin-org0.yaml) and
+[`fxconfig/admin-org1.yaml`](fxconfig/admin-org1.yaml). Their paths are relative
+to the repository root. The script and manual commands use these files directly:
+
+```bash
+./bin/fxconfig namespace list --config fxconfig/admin-org0.yaml
+./bin/fxconfig namespace list --config fxconfig/admin-org1.yaml
+```
+
+The channel's `LifecycleEndorsement` policy requires administrator endorsements
+from both organizations for namespace creation and policy updates. Existing
+networks need a channel configuration update or regeneration to adopt this rule.
+
 If the namespaces already exist, the script skips them. It also rechecks after
 a confirmed MVCC conflict during ledger replay, and proceeds only when that
 namespace is present in committed state.
@@ -345,6 +359,8 @@ status request can use another authorized reader's configuration.
 invalid transaction prints its validation code with `successful: false` and a
 nonzero exit code. `-n`, `--namespace`, and `--target-orgs` apply to Evaluate and
 Endorse; the active definition supplies the version.
+`endorse --is-init` calls `Init()` for an uninitialized, init-required definition;
+submit its prepared transaction and check finality with the same commands above.
 
 The SDK CLI constructs Gateway contract name `sample:1` and returns the original
 chaincode payload. In an application using the Go Gateway SDK:
@@ -607,6 +623,18 @@ ORG1_PKG=$(./bin/orchestrator lifecycle queryinstalled -c sampleconfig/admin-org
 ./bin/orchestrator lifecycle commit -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 -n sample-init -v 1.0 --sequence 1 --init-required
 ./bin/client invoke -c sampleconfig/client.yaml --namespace 1 -n sample-init --is-init '{"Function":"initialize","Args":["asset-init-demo","value-init-demo"]}'
 ./bin/client invoke -c sampleconfig/client.yaml --namespace 1 -n sample-init '{"Function":"compat-v3","Args":["asset-after-init","value-after-init","asset-after-init-delete"]}'
+```
+
+To initialize through the Gateway CLI instead, replace the custom client's
+`invoke --is-init` command above with these three stages before the ordinary
+invocation. Use one initialization path per definition sequence:
+
+```bash
+mkdir -p ../runtime/compatibility_service/gateway-client
+./bin/gateway_client endorse -c sampleconfig/client.yaml --namespace 1 -n sample-init --is-init --output ../runtime/compatibility_service/gateway-client/init.pb '{"Function":"initialize","Args":["asset-init-demo","value-init-demo"]}'
+./bin/gateway_client submit -c sampleconfig/client.yaml ../runtime/compatibility_service/gateway-client/init.pb | tee ../runtime/compatibility_service/gateway-client/init-submission.json
+SDK_INIT_TX_ID=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["tx_id"])' < ../runtime/compatibility_service/gateway-client/init-submission.json)
+./bin/gateway_client commitstatus -c sampleconfig/client.yaml --tx-id "$SDK_INIT_TX_ID"
 ```
 
 ## Optional: Multi-Orchestrator Candidate Routing

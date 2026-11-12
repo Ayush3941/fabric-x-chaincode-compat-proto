@@ -24,6 +24,7 @@ import (
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric-protos-go-apiv2/gateway"
 	msp "github.com/hyperledger/fabric-protos-go-apiv2/msp"
+	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	"github.com/spf13/cobra"
 	"google.golang.org/protobuf/proto"
 )
@@ -82,8 +83,10 @@ func newInvocationCommand(endorse bool) *cobra.Command {
 			}
 			targets, _ := cmd.Flags().GetStringSlice("target-orgs")
 			var output string
+			var isInit bool
 			if endorse {
 				output, _ = cmd.Flags().GetString("output")
+				isInit, _ = cmd.Flags().GetBool("is-init")
 				if strings.TrimSpace(output) == "" || output == "-" {
 					return fmt.Errorf("output must be a file path")
 				}
@@ -93,6 +96,12 @@ func newInvocationCommand(endorse bool) *cobra.Command {
 				proposal, err := contract.NewProposal(string(input[0]), gwclient.WithBytesArguments(input[1:]...), gwclient.WithTransient(transient), gwclient.WithEndorsingOrganizations(targets...))
 				if err != nil {
 					return err
+				}
+				if isInit {
+					proposal, err = proposalWithInit(connection.gateway, proposal)
+					if err != nil {
+						return fmt.Errorf("prepare Gateway Init proposal: %w", err)
+					}
 				}
 				if !endorse {
 					result, err := proposal.EvaluateWithContext(ctx)
@@ -126,9 +135,60 @@ func newInvocationCommand(endorse bool) *cobra.Command {
 	cmd.MarkFlagRequired("namespace") //nolint:errcheck
 	if endorse {
 		cmd.Flags().StringP("output", "o", "", "Output file for the SDK prepared transaction")
+		cmd.Flags().Bool("is-init", false, "Call Init for an uninitialized, init-required definition")
 		cmd.MarkFlagRequired("output") //nolint:errcheck
 	}
 	return cmd
+}
+
+// The pinned SDK has no Init proposal option. Set the field while the proposal
+// is unsigned, then let the SDK sign the complete proposal during endorsement.
+func proposalWithInit(gw *gwclient.Gateway, proposal *gwclient.Proposal) (*gwclient.Proposal, error) {
+	data, err := proposal.Bytes()
+	if err != nil {
+		return nil, err
+	}
+	proposed := &gateway.ProposedTransaction{}
+	if err := proto.Unmarshal(data, proposed); err != nil {
+		return nil, err
+	}
+	signed := proposed.GetProposal()
+	if signed == nil || len(signed.ProposalBytes) == 0 || len(signed.Signature) != 0 {
+		return nil, fmt.Errorf("Init requires an unsigned proposal")
+	}
+	fabricProposal := &peer.Proposal{}
+	if err := proto.Unmarshal(signed.ProposalBytes, fabricProposal); err != nil {
+		return nil, err
+	}
+	payload := &peer.ChaincodeProposalPayload{}
+	if err := proto.Unmarshal(fabricProposal.Payload, payload); err != nil {
+		return nil, err
+	}
+	invocation := &peer.ChaincodeInvocationSpec{}
+	if err := proto.Unmarshal(payload.Input, invocation); err != nil {
+		return nil, err
+	}
+	if invocation.GetChaincodeSpec().GetInput() == nil {
+		return nil, fmt.Errorf("proposal has no chaincode input")
+	}
+	invocation.ChaincodeSpec.Input.IsInit = true
+	payload.Input, err = proto.Marshal(invocation)
+	if err != nil {
+		return nil, err
+	}
+	fabricProposal.Payload, err = proto.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	signed.ProposalBytes, err = proto.Marshal(fabricProposal)
+	if err != nil {
+		return nil, err
+	}
+	data, err = proto.Marshal(proposed)
+	if err != nil {
+		return nil, err
+	}
+	return gw.NewProposal(data)
 }
 
 func newSubmitCommand() *cobra.Command {

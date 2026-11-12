@@ -65,6 +65,9 @@ while calling the official Go Gateway SDK. It constructs contract name
 and accepts `--target-orgs` for explicit organization selection. `Evaluate` and
 custom Query share execution logic in the existing Orchestrator files.
 `gateway_client endorse` writes an SDK `PreparedTransaction` to `--output`.
+Use `endorse --is-init` to call `Init()` for an uninitialized, init-required
+definition, then use the same Submit and CommitStatus commands. The CLI sets
+`ChaincodeInput.IsInit` before the SDK signs the proposal; Evaluate cannot use it.
 `gateway_client submit transaction.pb` checks the original identity and channel,
 then lets the SDK sign and submit it without re-executing chaincode or waiting
 for finality. `gateway_client commitstatus --tx-id ID` uses an independently

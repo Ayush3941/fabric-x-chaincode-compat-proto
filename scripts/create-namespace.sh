@@ -2,21 +2,17 @@
 set -euo pipefail
 
 source "$(cd "$(dirname "$0")" && pwd)/common.sh"
+cd "${PROJECT_ROOT}"
 
 [ -x "${FABRIC_X_BIN}/fxconfig" ] || {
   echo "ERROR: ${FABRIC_X_BIN}/fxconfig is missing. Run scripts/build-images.sh first." >&2
   exit 1
 }
 
-FXCONFIG_ORG0="${ARTIFACTS_DIR}/fxconfig-peer-org-0.yaml"
-FXCONFIG_ORG1="${ARTIFACTS_DIR}/fxconfig-peer-org-1.yaml"
+FXCONFIG_ORG0="${PROJECT_ROOT}/fxconfig/admin-org0.yaml"
+FXCONFIG_ORG1="${PROJECT_ROOT}/fxconfig/admin-org1.yaml"
 THRESHOLD_POLICY_CERT="${ARTIFACTS_DIR}/peerOrganizations/peer-org-0/users/client@peer-org-0/msp/signcerts/client@peer-org-0-cert.pem"
 mkdir -p "${ARTIFACTS_DIR}/fxconfig-tx"
-
-sed "s|ARTIFACTS_DIR|${ARTIFACTS_DIR}|g" \
-  "${PROJECT_ROOT}/fxconfig/peer-org-0.yaml" >"${FXCONFIG_ORG0}"
-sed "s|ARTIFACTS_DIR|${ARTIFACTS_DIR}|g" \
-  "${PROJECT_ROOT}/fxconfig/peer-org-1.yaml" >"${FXCONFIG_ORG1}"
 
 run_fxconfig() {
   FABRIC_LOGGING_SPEC="${FABRIC_LOGGING_SPEC:-error}" "${FABRIC_X_BIN}/fxconfig" "$@"
