@@ -40,22 +40,22 @@ func main() {
 
 func newCommand() *cobra.Command {
 	cmd := &cobra.Command{
-		Use: "gateway_client", Short: "Client for the four Fabric Gateway SDK transaction operations",
+		Use: "gateway_client", Short: "Fabric Gateway SDK client for transactions and chaincode events",
 		SilenceUsage: true, SilenceErrors: true,
 		CompletionOptions: cobra.CompletionOptions{DisableDefaultCmd: true},
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
 			timeout, _ := cmd.Flags().GetDuration("timeout")
-			if timeout <= 0 {
-				return fmt.Errorf("timeout must be positive")
+			if timeout < 0 {
+				return fmt.Errorf("timeout must not be negative")
 			}
 			return nil
 		},
 	}
 	cmd.PersistentFlags().StringP("config", "c", "", "Path to the existing client YAML configuration")
 	cmd.PersistentFlags().String("host", "", "Target orchestrator host:port")
-	cmd.PersistentFlags().Duration("timeout", 60*time.Second, "Deadline for this Gateway operation")
+	cmd.PersistentFlags().Duration("timeout", 60*time.Second, "Deadline for this Gateway operation; 0 waits until interrupted")
 	cmd.MarkPersistentFlagRequired("config") //nolint:errcheck
-	cmd.AddCommand(newInvocationCommand(false), newInvocationCommand(true), newSubmitCommand(), newCommitStatusCommand())
+	cmd.AddCommand(newInvocationCommand(false), newInvocationCommand(true), newSubmitCommand(), newCommitStatusCommand(), newEventsCommand())
 	return cmd
 }
 
@@ -76,10 +76,9 @@ func newInvocationCommand(endorse bool) *cobra.Command {
 			if len(input) == 0 || len(input[0]) == 0 {
 				return fmt.Errorf("function is required")
 			}
-			name, _ := cmd.Flags().GetString("name")
-			namespace, _ := cmd.Flags().GetString("namespace")
-			if name == "" || namespace == "" || strings.ContainsAny(name+namespace, ": \t\r\n") {
-				return fmt.Errorf("name and namespace must be separate, nonempty values without colons or whitespace")
+			route, err := chaincodeRoute(cmd)
+			if err != nil {
+				return err
 			}
 			targets, _ := cmd.Flags().GetStringSlice("target-orgs")
 			var output string
@@ -92,7 +91,7 @@ func newInvocationCommand(endorse bool) *cobra.Command {
 				}
 			}
 			return withGateway(cmd, func(ctx context.Context, connection *gatewayConnection) error {
-				contract := connection.gateway.GetNetwork(connection.config.ChannelID).GetContract(name + ":" + namespace)
+				contract := connection.gateway.GetNetwork(connection.config.ChannelID).GetContract(route)
 				proposal, err := contract.NewProposal(string(input[0]), gwclient.WithBytesArguments(input[1:]...), gwclient.WithTransient(transient), gwclient.WithEndorsingOrganizations(targets...))
 				if err != nil {
 					return err
@@ -128,17 +127,30 @@ func newInvocationCommand(endorse bool) *cobra.Command {
 			})
 		},
 	}
-	cmd.Flags().StringP("name", "n", "", "Committed chaincode name; execution uses its active definition")
-	cmd.Flags().String("namespace", "", "Fabric-X namespace")
+	addChaincodeFlags(cmd)
 	cmd.Flags().StringSlice("target-orgs", nil, "Target organization MSP IDs")
-	cmd.MarkFlagRequired("name")      //nolint:errcheck
-	cmd.MarkFlagRequired("namespace") //nolint:errcheck
 	if endorse {
 		cmd.Flags().StringP("output", "o", "", "Output file for the SDK prepared transaction")
 		cmd.Flags().Bool("is-init", false, "Call Init for an uninitialized, init-required definition")
 		cmd.MarkFlagRequired("output") //nolint:errcheck
 	}
 	return cmd
+}
+
+func addChaincodeFlags(cmd *cobra.Command) {
+	cmd.Flags().StringP("name", "n", "", "Committed chaincode name; execution uses its active definition")
+	cmd.Flags().String("namespace", "", "Fabric-X namespace")
+	cmd.MarkFlagRequired("name")      //nolint:errcheck
+	cmd.MarkFlagRequired("namespace") //nolint:errcheck
+}
+
+func chaincodeRoute(cmd *cobra.Command) (string, error) {
+	name, _ := cmd.Flags().GetString("name")
+	namespace, _ := cmd.Flags().GetString("namespace")
+	if name == "" || namespace == "" || strings.ContainsAny(name+namespace, ": \t\r\n") {
+		return "", fmt.Errorf("name and namespace must be separate, nonempty values without colons or whitespace")
+	}
+	return name + ":" + namespace, nil
 }
 
 // The pinned SDK has no Init proposal option. Set the field while the proposal
@@ -267,6 +279,78 @@ func newCommitStatusCommand() *cobra.Command {
 	return cmd
 }
 
+func newEventsCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use: "events", Short: "Listen for committed chaincode events, printing one JSON object per event", Args: cobra.NoArgs,
+		Long: "Listen until interrupted, or until --timeout expires. Without a start block or saved checkpoint, only future events are delivered. Reuse a checkpoint file only for the same channel and chaincode.",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			route, err := chaincodeRoute(cmd)
+			if err != nil {
+				return err
+			}
+			var options []gwclient.ChaincodeEventsOption
+			if cmd.Flags().Changed("start-block") {
+				start, _ := cmd.Flags().GetUint64("start-block")
+				options = append(options, gwclient.WithStartBlock(start))
+			}
+			var checkpoint *gwclient.FileCheckpointer
+			if cmd.Flags().Changed("checkpoint") {
+				path, _ := cmd.Flags().GetString("checkpoint")
+				if strings.TrimSpace(path) == "" || path == "-" {
+					return fmt.Errorf("checkpoint must be a file path")
+				}
+				checkpoint, err = gwclient.NewFileCheckpointer(path)
+				if err != nil {
+					return fmt.Errorf("open event checkpoint: %w", err)
+				}
+				defer checkpoint.Close() //nolint:errcheck
+				options = append(options, gwclient.WithCheckpoint(checkpoint))
+			}
+			return withGateway(cmd, func(ctx context.Context, connection *gatewayConnection) error {
+				events, err := connection.gateway.GetNetwork(connection.config.ChannelID).ChaincodeEvents(ctx, route, options...)
+				if err != nil {
+					return fmt.Errorf("Gateway ChaincodeEvents: %w", err)
+				}
+				fmt.Fprintf(cmd.ErrOrStderr(), "Watching %s on channel %s; press Ctrl+C to stop\n", route, connection.config.ChannelID)
+				encoder := json.NewEncoder(cmd.OutOrStdout())
+				for event := range events {
+					out := struct {
+						BlockNum      uint64 `json:"block_num"`
+						TxID          string `json:"tx_id"`
+						ChaincodeName string `json:"chaincode_name"`
+						EventName     string `json:"event_name"`
+						Payload       string `json:"payload,omitempty"`
+						PayloadBase64 string `json:"payload_base64,omitempty"`
+					}{BlockNum: event.BlockNumber, TxID: event.TransactionID, ChaincodeName: event.ChaincodeName, EventName: event.EventName, PayloadBase64: base64.StdEncoding.EncodeToString(event.Payload)}
+					if utf8.Valid(event.Payload) {
+						out.Payload = string(event.Payload)
+					}
+					if err := encoder.Encode(out); err != nil {
+						return fmt.Errorf("write chaincode event: %w", err)
+					}
+					if checkpoint != nil {
+						if err := checkpoint.CheckpointChaincodeEvent(event); err != nil {
+							return fmt.Errorf("save event checkpoint: %w", err)
+						}
+					}
+				}
+				if ctx.Err() == context.Canceled {
+					return nil
+				}
+				if err := ctx.Err(); err != nil {
+					return fmt.Errorf("Gateway ChaincodeEvents: %w", err)
+				}
+				return fmt.Errorf("Gateway ChaincodeEvents stream closed unexpectedly; reconnect using a checkpoint or start block")
+			})
+		},
+	}
+	addChaincodeFlags(cmd)
+	cmd.Flags().Uint64("start-block", 0, "Replay from this block, inclusive, then follow new events; omitted means future events only")
+	cmd.Flags().String("checkpoint", "", "SDK checkpoint file to resume and save progress after each printed event; takes precedence over start-block")
+	cmd.Flags().Duration("timeout", 0, "Stop listening after this duration; 0 waits until interrupted")
+	return cmd
+}
+
 type gatewayConnection struct {
 	config      client.Config
 	gateway     *gwclient.Gateway
@@ -312,7 +396,13 @@ func withGateway(cmd *cobra.Command, run func(context.Context, *gatewayConnectio
 	}
 	defer gw.Close() //nolint:errcheck
 	timeout, _ := cmd.Flags().GetDuration("timeout")
-	ctx, cancel := context.WithTimeout(cmd.Context(), timeout)
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(cmd.Context(), timeout)
+	} else {
+		ctx, cancel = context.WithCancel(cmd.Context())
+	}
 	defer cancel()
 	return run(ctx, &gatewayConnection{config: cfg, gateway: gw, identity: id, certificate: cert})
 }

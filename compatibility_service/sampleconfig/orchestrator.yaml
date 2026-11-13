@@ -76,7 +76,7 @@ query-service:
 chaincode-resolver:
   static:
     - msp-id: org-0
-      name: asset-transfer
+      name: asset-transfer-events
       version: "1.0"
       address: 127.0.0.1:10001
       tls:
