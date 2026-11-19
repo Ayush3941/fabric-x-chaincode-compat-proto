@@ -34,6 +34,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 func TestCompareCanonicalResultsAcceptsMatchingRemoteResults(t *testing.T) {
@@ -302,7 +303,7 @@ func TestFinalityTimeoutRemainsSubmittedWithoutBackgroundChecks(t *testing.T) {
 		queries.Add(1)
 		return &committerpb.TxStatusResponse{Statuses: []*committerpb.TxStatus{observed.Load()}}, nil
 	}})
-	out, err := service.submitAndWaitFinality(context.Background(), end, InvocationResponse{TxID: record.Key, Status: 200}, record.Key, record, nil)
+	out, err := service.submitAndWaitFinality(context.Background(), end, InvocationResponse{TxID: record.Key, Status: 200}, record.Key, record)
 	if err != nil || !out.Submitted || !out.FinalityPending || out.CommitStatus != "" || out.ChaincodeEvent != nil {
 		t.Fatalf("timeout must return pending submission: response=%+v err=%v", out, err)
 	}
@@ -365,14 +366,13 @@ func TestLazyReconciliationBatchesPendingRecords(t *testing.T) {
 			finalityTestStatus("unrequested", committerpb.Status_COMMITTED), nil,
 		}}, nil
 	}})
-	var initialized atomic.Int32
 	records := make(map[string]*idempotencyRecord)
 	for _, id := range []string{"a", "b", "c", "active"} {
 		record, _, err := service.idempotency.begin(id, "digest-"+id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		service.idempotency.markSubmitted(record, InvocationResponse{TxID: id, Status: 200, Submitted: true, Payload: "response-" + id}, end, func(context.Context) error { initialized.Add(1); return nil })
+		service.idempotency.markSubmitted(record, InvocationResponse{TxID: id, Status: 200, Submitted: true, Payload: "response-" + id}, end)
 		records[id] = record
 	}
 	if !records["active"].tryLockFinality() {
@@ -395,8 +395,8 @@ func TestLazyReconciliationBatchesPendingRecords(t *testing.T) {
 	if a.CommitStatus != "COMMITTED" || a.Payload != "response-a" || a.ChaincodeEvent == nil || b.CommitStatus != "ABORTED_MVCC_CONFLICT" || b.Payload != "response-b" || b.ChaincodeEvent != nil {
 		t.Fatalf("store results were mixed: a=%+v b=%+v", a, b)
 	}
-	if initialized.Load() != 1 || submitter.calls.Load() != 0 {
-		t.Fatal("maintenance repeated submission or finalized a noncommitted init")
+	if submitter.calls.Load() != 0 {
+		t.Fatal("maintenance resubmitted a transaction")
 	}
 }
 
@@ -404,7 +404,7 @@ func TestLazyReconciliationQueryFailureKeepsPending(t *testing.T) {
 	service, _, record, end := newFinalityTestService(t, &finalityTestQuery{get: func(context.Context, *committerpb.TxStatusQuery) (*committerpb.TxStatusResponse, error) {
 		return nil, errors.New("query service unavailable")
 	}})
-	service.idempotency.markSubmitted(record, InvocationResponse{TxID: record.Key, Submitted: true}, end, nil)
+	service.idempotency.markSubmitted(record, InvocationResponse{TxID: record.Key, Submitted: true}, end)
 	service.reconcilePending(context.Background())
 	assertFinalityState(t, service, record, idempotencySubmitted)
 	if !record.tryLockFinality() {
@@ -428,7 +428,7 @@ func TestLazyReconciliationDoesNotBlockSubmissionOrQueueWorkers(t *testing.T) {
 		}
 	}})
 	service.cfg.FinalityTimeout = 3 * time.Second
-	service.idempotency.markSubmitted(old, InvocationResponse{TxID: oldTransactionID, Submitted: true}, end, nil)
+	service.idempotency.markSubmitted(old, InvocationResponse{TxID: oldTransactionID, Submitted: true}, end)
 	service.triggerReconciliation()
 	select {
 	case <-entered:
@@ -444,7 +444,7 @@ func TestLazyReconciliationDoesNotBlockSubmissionOrQueueWorkers(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
-	out, err := service.submitTransaction(ctx, end, InvocationResponse{TxID: "new", Status: 200}, "new", fresh, nil)
+	out, err := service.submitTransaction(ctx, end, InvocationResponse{TxID: "new", Status: 200}, "new", fresh)
 	if err != nil || !out.Submitted || out.TxID != "new" || out.CommitStatus != "" || submitter.calls.Load() != 1 {
 		t.Fatalf("old work delayed or contaminated the new submission: %+v %v", out, err)
 	}
@@ -475,7 +475,7 @@ func TestLazyReconciliationStopsOnServiceClose(t *testing.T) {
 		close(stopped)
 		return nil, ctx.Err()
 	}})
-	service.idempotency.markSubmitted(record, InvocationResponse{TxID: record.Key, Submitted: true}, end, nil)
+	service.idempotency.markSubmitted(record, InvocationResponse{TxID: record.Key, Submitted: true}, end)
 	service.triggerReconciliation()
 	select {
 	case <-entered:
@@ -508,7 +508,7 @@ func TestLazyReconciliationLimitsEachStatusBatch(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		service.idempotency.markSubmitted(record, InvocationResponse{TxID: key, Submitted: true}, end, nil)
+		service.idempotency.markSubmitted(record, InvocationResponse{TxID: key, Submitted: true}, end)
 	}
 	service.triggerReconciliation()
 	waitForRecoveryPass(t, service)
@@ -521,7 +521,7 @@ func TestLazyReconciliationExcludesTheTriggeringSubmission(t *testing.T) {
 		return &committerpb.TxStatusResponse{}, nil
 	}})
 	cutoff := time.Now()
-	service.idempotency.markSubmitted(record, InvocationResponse{TxID: record.Key, Submitted: true}, end, nil)
+	service.idempotency.markSubmitted(record, InvocationResponse{TxID: record.Key, Submitted: true}, end)
 	service.reconcilePendingBefore(t.Context(), cutoff)
 	if queries.Load() != 0 {
 		t.Fatal("a delayed lazy pass began observing its own new submission")
@@ -549,42 +549,30 @@ func waitForRecoveryPass(t *testing.T, service *Service) {
 	}
 }
 
-func TestLazyFinalityAfterCallerCancellationRunsInitOnce(t *testing.T) {
+func TestLazyFinalityAfterCallerCancellation(t *testing.T) {
 	var observed atomic.Pointer[committerpb.TxStatus]
-	service, _, record, end := newFinalityTestService(t, &finalityTestQuery{get: func(context.Context, *committerpb.TxStatusQuery) (*committerpb.TxStatusResponse, error) {
+	service, submitter, record, end := newFinalityTestService(t, &finalityTestQuery{get: func(context.Context, *committerpb.TxStatusQuery) (*committerpb.TxStatusResponse, error) {
 		return &committerpb.TxStatusResponse{Statuses: []*committerpb.TxStatus{observed.Load()}}, nil
 	}})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	var initialized atomic.Int32
-	bookkeepingErr := errors.New("initialization bookkeeping failed")
+	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, _ = service.submitAndWaitFinality(ctx, end, InvocationResponse{TxID: record.Key}, record.Key, record, func(ctx context.Context) error {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			initialized.Add(1)
-			return bookkeepingErr
-		})
+		_, _ = service.submitAndWaitFinality(ctx, end, InvocationResponse{TxID: record.Key}, record.Key, record)
 	}()
 	<-record.submitted
 	cancel()
 	<-done
 	assertFinalityState(t, service, record, idempotencySubmitted)
-	if initialized.Load() != 0 {
-		t.Fatal("canceled request finalized init")
-	}
 	observed.Store(finalityTestStatus(record.Key, committerpb.Status_COMMITTED))
-	service.reconcilePending(context.Background())
-	out, err := service.replaySubmission(context.Background(), record)
-	if !errors.Is(err, bookkeepingErr) || out.CommitStatus != "COMMITTED" || out.FinalityPending || initialized.Load() != 1 {
-		t.Fatalf("lazy init finality lost: response=%+v err=%v calls=%d", out, err, initialized.Load())
+	service.reconcilePending(t.Context())
+	out, err := service.replaySubmission(t.Context(), record)
+	if err != nil || out.CommitStatus != "COMMITTED" || out.FinalityPending || out.ChaincodeEvent == nil {
+		t.Fatalf("lazy finality lost: %+v %v", out, err)
 	}
-	service.reconcilePending(context.Background())
-	if initialized.Load() != 1 {
-		t.Fatal("initialization repeated")
+	service.reconcilePending(t.Context())
+	if submitter.calls.Load() != 1 {
+		t.Fatal("maintenance resubmitted transaction")
 	}
 	assertFinalityState(t, service, record, idempotencyCompleted)
 }
@@ -609,8 +597,7 @@ func TestFinalityObservationFailuresRemainPending(t *testing.T) {
 				return &committerpb.TxStatusResponse{Statuses: []*committerpb.TxStatus{result}}, nil
 			}})
 			service.notify = &finalityTestNotifier{mode: mode}
-			var afterCommit atomic.Int32
-			out, err := service.submitAndWaitFinality(context.Background(), end, InvocationResponse{TxID: record.Key}, record.Key, record, func(context.Context) error { afterCommit.Add(1); return nil })
+			out, err := service.submitAndWaitFinality(context.Background(), end, InvocationResponse{TxID: record.Key}, record.Key, record)
 			if err != nil || !out.FinalityPending || out.CommitStatus != "" {
 				t.Fatalf("observation failure became ledger outcome: response=%+v err=%v", out, err)
 			}
@@ -620,7 +607,7 @@ func TestFinalityObservationFailuresRemainPending(t *testing.T) {
 			recovered.Store(true)
 			service.reconcilePending(context.Background())
 			out, err = service.replaySubmission(context.Background(), record)
-			if err != nil || out.FinalityPending || out.CommitStatus != "ABORTED_MVCC_CONFLICT" || out.ChaincodeEvent != nil || afterCommit.Load() != 0 {
+			if err != nil || out.FinalityPending || out.CommitStatus != "ABORTED_MVCC_CONFLICT" || out.ChaincodeEvent != nil {
 				t.Fatalf("invalid finality: response=%+v err=%v", out, err)
 			}
 			assertFinalityState(t, service, record, idempotencyCompleted)
@@ -634,7 +621,7 @@ func TestFinalityObservationFailuresRemainPending(t *testing.T) {
 func TestFinalityNotificationCanCompleteWithoutQueryStatus(t *testing.T) {
 	service, _, record, end := newFinalityTestService(t, nil)
 	service.notify = &finalityTestNotifier{mode: "committed"}
-	out, err := service.submitAndWaitFinality(context.Background(), end, InvocationResponse{TxID: record.Key}, record.Key, record, nil)
+	out, err := service.submitAndWaitFinality(context.Background(), end, InvocationResponse{TxID: record.Key}, record.Key, record)
 	if err != nil || out.CommitStatus != "COMMITTED" || out.FinalityPending || out.ChaincodeEvent == nil {
 		t.Fatalf("notification finality lost: response=%+v err=%v", out, err)
 	}
@@ -647,7 +634,7 @@ func TestFinalitySubscriptionStopsWhenRequestEnds(t *testing.T) {
 	service.cfg.FinalityTimeout = 3 * time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
-	out, err := service.submitAndWaitFinality(ctx, end, InvocationResponse{TxID: record.Key}, record.Key, record, nil)
+	out, err := service.submitAndWaitFinality(ctx, end, InvocationResponse{TxID: record.Key}, record.Key, record)
 	if err != nil || !out.FinalityPending {
 		t.Fatalf("canceled wait lost pending state: %+v %v", out, err)
 	}
@@ -662,7 +649,7 @@ func TestFinalitySubscriptionStopsWhenRequestEnds(t *testing.T) {
 func TestFinalitySubmissionFailureDoesNotCheckStatus(t *testing.T) {
 	service, submitter, record, end := newFinalityTestService(t, nil)
 	submitter.err = errors.New("ordering unavailable")
-	out, err := service.submitAndWaitFinality(context.Background(), end, InvocationResponse{TxID: record.Key}, record.Key, record, nil)
+	out, err := service.submitAndWaitFinality(context.Background(), end, InvocationResponse{TxID: record.Key}, record.Key, record)
 	if err == nil || out.Submitted || out.FinalityPending {
 		t.Fatalf("submission error lost: response=%+v err=%v", out, err)
 	}
@@ -889,6 +876,16 @@ func (q *finalityTestQuery) GetTransactionStatus(ctx context.Context, query *com
 	return q.get(ctx, query)
 }
 
+func (q *finalityTestQuery) BeginView(context.Context, *committerpb.ViewParameters, ...grpc.CallOption) (*committerpb.View, error) {
+	return &committerpb.View{Id: "test-registry-view"}, nil
+}
+func (q *finalityTestQuery) EndView(context.Context, *committerpb.View, ...grpc.CallOption) (*emptypb.Empty, error) {
+	return &emptypb.Empty{}, nil
+}
+func (q *finalityTestQuery) GetRows(context.Context, *committerpb.Query, ...grpc.CallOption) (*committerpb.Rows, error) {
+	return &committerpb.Rows{}, nil
+}
+
 type finalityTestNotifier struct {
 	committerpb.NotifierClient
 	mode    string
@@ -1036,7 +1033,7 @@ func TestUncertainSubmissionStaysPendingAndIsNotResent(t *testing.T) {
 	}}
 	service, submitter, record, end := newFinalityTestService(t, query)
 	submitter.err = &orderingSubmissionError{err: context.DeadlineExceeded, uncertain: true}
-	out, err := service.submitAndWaitFinality(t.Context(), end, InvocationResponse{TxID: record.Key}, record.Key, record, nil)
+	out, err := service.submitAndWaitFinality(t.Context(), end, InvocationResponse{TxID: record.Key}, record.Key, record)
 	if err == nil || !out.Submitted || !out.FinalityPending {
 		t.Fatalf("lost ordering acknowledgment was treated as a definite failure: %+v %v", out, err)
 	}
@@ -1062,12 +1059,12 @@ func TestCustomInvokePostSubmitDelayRemainsRequestBounded(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	// A canceled request must not be sent merely because a delay was configured.
-	if _, err := service.submitAndWaitFinality(ctx, end, InvocationResponse{TxID: record.Key}, record.Key, record, nil); !errors.Is(err, context.Canceled) {
+	if _, err := service.submitAndWaitFinality(ctx, end, InvocationResponse{TxID: record.Key}, record.Key, record); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancellation was ignored: %v", err)
 	}
 	service.cfg.WaitAfterSubmit = 20 * time.Millisecond
 	started := time.Now()
-	out, err := service.submitAndWaitFinality(t.Context(), end, InvocationResponse{TxID: record.Key}, record.Key, record, nil)
+	out, err := service.submitAndWaitFinality(t.Context(), end, InvocationResponse{TxID: record.Key}, record.Key, record)
 	if err != nil || out.CommitStatus != "COMMITTED" || time.Since(started) < service.cfg.WaitAfterSubmit {
 		t.Fatalf("custom post-submit delay was lost: %+v %v", out, err)
 	}

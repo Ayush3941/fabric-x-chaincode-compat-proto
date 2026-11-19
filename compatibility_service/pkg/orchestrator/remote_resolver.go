@@ -12,7 +12,6 @@ import (
 
 	"compatibility_service/pkg/ccresolver"
 	"compatibility_service/pkg/config"
-	"compatibility_service/pkg/lifecycle"
 	sdk "github.com/hyperledger/fabric-x-sdk"
 	"github.com/hyperledger/fabric-x-sdk/network"
 )
@@ -51,7 +50,6 @@ type remoteOrchestratorResolveRequest struct {
 type remoteOrchestratorResolver interface {
 	AvailableMSPs() map[string]struct{}
 	Resolve(context.Context, remoteOrchestratorResolveRequest) ([]*OrchestratorContact, bool, error)
-	RemotePeers(context.Context, remoteOrchestratorResolveRequest) ([]lifecycle.RemotePeer, error)
 	Close() error
 }
 
@@ -120,34 +118,6 @@ func (r *remoteOrchestratorResolvers) Resolve(ctx context.Context, req remoteOrc
 	return nil, false, nil
 }
 
-func (r *remoteOrchestratorResolvers) RemotePeers(ctx context.Context, req remoteOrchestratorResolveRequest) ([]lifecycle.RemotePeer, error) {
-	seen := make(map[string]struct{})
-	var peers []lifecycle.RemotePeer
-	if r.static != nil {
-		staticPeers, err := r.static.RemotePeers(ctx, req)
-		if err != nil {
-			return nil, err
-		}
-		for _, peer := range staticPeers {
-			seen[peer.MSPID()] = struct{}{}
-			peers = append(peers, peer)
-		}
-	}
-	if r.dynamic != nil {
-		dynamicPeers, err := r.dynamic.RemotePeers(ctx, req)
-		if err != nil {
-			return nil, err
-		}
-		for _, peer := range dynamicPeers {
-			if _, ok := seen[peer.MSPID()]; ok {
-				continue
-			}
-			peers = append(peers, peer)
-		}
-	}
-	return peers, nil
-}
-
 func (r *remoteOrchestratorResolvers) Close() error {
 	var err error
 	if r.static != nil {
@@ -187,16 +157,6 @@ func (r *staticRemoteOrchestratorResolver) Resolve(_ context.Context, req remote
 		return nil, false, nil
 	}
 	return append([]*OrchestratorContact(nil), contacts...), true, nil
-}
-
-func (r *staticRemoteOrchestratorResolver) RemotePeers(_ context.Context, req remoteOrchestratorResolveRequest) ([]lifecycle.RemotePeer, error) {
-	var peers []lifecycle.RemotePeer
-	for _, peer := range lifecycleRemoteCandidates(r.contacts) {
-		if peer.MSPID() != req.RequesterMSPID {
-			peers = append(peers, peer)
-		}
-	}
-	return peers, nil
 }
 
 func (r *staticRemoteOrchestratorResolver) Close() error {
@@ -304,25 +264,6 @@ func (r *dynamicRemoteOrchestratorResolver) Resolve(ctx context.Context, req rem
 	r.logger.Infof("remote orchestrator resolver dynamic grpc match requester_msp=%s target_msp=%s candidates=%d resolver=%s",
 		req.RequesterMSPID, req.TargetMSPID, len(contacts), r.resolverAddress)
 	return contacts, true, nil
-}
-
-func (r *dynamicRemoteOrchestratorResolver) RemotePeers(ctx context.Context, req remoteOrchestratorResolveRequest) ([]lifecycle.RemotePeer, error) {
-	peers := make([]lifecycle.RemotePeer, 0, len(r.targetMSPIDs))
-	for _, mspID := range r.targetMSPIDs {
-		if mspID == req.RequesterMSPID {
-			continue
-		}
-		targetReq := req
-		targetReq.TargetMSPID = mspID
-		contacts, ok, err := r.Resolve(ctx, targetReq)
-		if err != nil {
-			return nil, err
-		}
-		if ok && len(contacts) > 0 {
-			peers = append(peers, contacts[0])
-		}
-	}
-	return peers, nil
 }
 
 func (r *dynamicRemoteOrchestratorResolver) Close() error {

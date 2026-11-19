@@ -5,6 +5,7 @@
 package e2e_test
 
 import (
+	"compatibility_service/pkg/lifecycle"
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
@@ -34,6 +35,12 @@ func TestDistinctSameOrgEndorsementsAndPolicyUpdate(t *testing.T) {
 		root: root, compatDir: filepath.Join(root, "compatibility_service"), chaincodeDir: filepath.Join(root, "sample_external_chaincode"),
 		ports: nextPorts(), proposalPolicy: "OR('org-0.member')", namespace: fmt.Sprintf("policy_e2e_%d", time.Now().UnixNano()),
 	}
+	h.chaincodeDefinition = &lifecycle.ChaincodeDefinition{Name: fmt.Sprintf("policy_chaincode_%d", time.Now().UnixNano()), Version: "1.0", Sequence: 1}
+	h.runtimeDefinitions = []lifecycle.ChaincodeDefinition{*h.chaincodeDefinition}
+	deploymentCtx, deploymentCancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	h.deployDefinition(t, deploymentCtx, *h.chaincodeDefinition)
+	deploymentCancel()
+
 	dir := t.TempDir()
 	logDir := filepath.Join(root, "runtime", "compatibility_service", "endorsement-policy")
 	if err := os.MkdirAll(logDir, 0o755); err != nil {

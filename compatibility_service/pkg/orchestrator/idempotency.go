@@ -34,14 +34,12 @@ type idempotencyRecord struct {
 	submitted     chan struct{}
 	done          chan struct{}
 	finalityCheck chan struct{}
-	afterCommit   func(context.Context) error
 	event         *ChaincodeEvent
 }
 
 type submittedInvocation struct {
-	Response    InvocationResponse
-	Event       *ChaincodeEvent
-	AfterCommit func(context.Context) error
+	Response InvocationResponse
+	Event    *ChaincodeEvent
 }
 
 type idempotencyStore struct {
@@ -142,11 +140,11 @@ func (s *idempotencyStore) markExecuted(record *idempotencyRecord, helperTxID st
 	record.UpdatedAt = time.Now()
 }
 
-func (s *idempotencyStore) markSubmitted(record *idempotencyRecord, response InvocationResponse, end sdk.Endorsement, afterCommit func(context.Context) error) {
-	s.markSubmission(record, response, end, afterCommit, nil)
+func (s *idempotencyStore) markSubmitted(record *idempotencyRecord, response InvocationResponse, end sdk.Endorsement) {
+	s.markSubmission(record, response, end, nil)
 }
 
-func (s *idempotencyStore) markSubmission(record *idempotencyRecord, response InvocationResponse, end sdk.Endorsement, afterCommit func(context.Context) error, submitErr error) {
+func (s *idempotencyStore) markSubmission(record *idempotencyRecord, response InvocationResponse, end sdk.Endorsement, submitErr error) {
 	if record == nil {
 		return
 	}
@@ -162,7 +160,6 @@ func (s *idempotencyStore) markSubmission(record *idempotencyRecord, response In
 	// Retain only the response/event needed by active callers, never the signed
 	// proposal (which can contain transient data), endorsements, or read/write set.
 	record.event = event
-	record.afterCommit = afterCommit
 	record.State = idempotencySubmitted
 	record.UpdatedAt = time.Now()
 	close(record.submitted)
@@ -170,7 +167,7 @@ func (s *idempotencyStore) markSubmission(record *idempotencyRecord, response In
 
 // submissionOutcome distinguishes a successful ordering acknowledgment from an
 // uncertain delivery. A later final status also proves delivery, independently
-// of transaction validity or post-commit lifecycle bookkeeping errors.
+// of transaction validity.
 func (s *idempotencyStore) submissionOutcome(record *idempotencyRecord) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -212,7 +209,7 @@ func (s *idempotencyStore) pending(record *idempotencyRecord) (submittedInvocati
 	if record == nil || record.State != idempotencySubmitted {
 		return submittedInvocation{}, false
 	}
-	return submittedInvocation{Response: record.Response, Event: record.event, AfterCommit: record.afterCommit}, true
+	return submittedInvocation{Response: record.Response, Event: record.event}, true
 }
 
 func (s *idempotencyStore) pendingRecords(limit int) []*idempotencyRecord {
@@ -261,7 +258,7 @@ func (r *idempotencyRecord) tryLockFinality() bool {
 }
 
 // confirmFinality hands the known outcome to existing callers, then evicts it.
-// Unfinished lifecycle work is kept separately from this completed transaction.
+// Completed application transactions are not retained in the store.
 func (s *idempotencyStore) confirmFinality(record *idempotencyRecord, response InvocationResponse, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -272,7 +269,7 @@ func (s *idempotencyStore) confirmFinality(record *idempotencyRecord, response I
 	record.Response, record.Err = response, err
 	record.State = idempotencyCompleted
 	record.UpdatedAt = time.Now()
-	record.afterCommit, record.event = nil, nil
+	record.event = nil
 	close(record.done)
 	s.remove(record)
 }

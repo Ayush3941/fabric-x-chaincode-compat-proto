@@ -70,7 +70,6 @@ type Config struct {
 	RemoteOrgs         []RemoteOrchestratorConfig       `mapstructure:"remote-orchestrators"`
 	RemoteResolver     RemoteOrchestratorResolverConfig `mapstructure:"remote-orchestrator-resolver"`
 	ProposalAuth       ProposalAuthConfig               `mapstructure:"proposal-auth"`
-	LifecycleAuth      lifecycle.AuthConfig             `mapstructure:"lifecycle-auth"`
 	WaitAfterSubmit    time.Duration                    `mapstructure:"wait-after-submit"`
 	RequestTimeout     time.Duration                    `mapstructure:"request-timeout"`
 	FinalityTimeout    time.Duration                    `mapstructure:"finality-timeout"`
@@ -174,18 +173,17 @@ type Service struct {
 	resolver      chaincodeConnectionResolver
 	remotes       remoteOrchestratorResolver
 	proposalAuth  *proposalVerifier
-	lifecycleAuth *lifecycle.Authorizer
 	logger        sdk.Logger
 
 	// A submission can trigger one bounded maintenance pass. No timer or
 	// permanent worker runs between requests, and shutdown owns cancellation.
-	recoveryMu       sync.Mutex
-	recoveryCtx      context.Context
-	recoveryCancel   context.CancelFunc
-	recoveryRunning  bool
-	recoveryClosed   bool
-	recoveryWait     sync.WaitGroup
-	lifecyclePending map[lifecycleOperation]*pendingLifecycle
+	recoveryMu      sync.Mutex
+	recoveryCtx     context.Context
+	recoveryCancel  context.CancelFunc
+	recoveryRunning bool
+	recoveryClosed  bool
+	recoveryWait    sync.WaitGroup
+	lifecycleSyncMu sync.Mutex
 }
 
 // Loggers separates the deployable service logs by logical component.
@@ -221,17 +219,6 @@ func NewWithLoggers(ctx context.Context, cfg Config, loggers Loggers) (*Service,
 	signer, err := identity.SignerFromMSP(cfg.Identity.MSPDir, cfg.Identity.MspID)
 	if err != nil {
 		return nil, fmt.Errorf("load identity: %w", err)
-	}
-	lifecycleAuth, err := lifecycle.NewAuthorizer(proposalAuth.trust, cfg.ChannelID, cfg.Identity.MspID, cfg.LifecycleAuth)
-	if err != nil {
-		return nil, fmt.Errorf("configure lifecycle authorization: %w", err)
-	}
-	creator, err := signer.Serialize()
-	if err != nil {
-		return nil, err
-	}
-	if err := lifecycleAuth.ValidateOrchestrator(creator); err != nil {
-		return nil, err
 	}
 
 	queryPeer, err := network.NewPeer(cfg.QueryService.ToPeerConf())
@@ -348,7 +335,6 @@ func NewWithLoggers(ctx context.Context, cfg Config, loggers Loggers) (*Service,
 		resolver:      resolver,
 		remotes:       remoteResolver,
 		proposalAuth:  proposalAuth,
-		lifecycleAuth: lifecycleAuth,
 		logger:        orchestratorLogger,
 	}
 	svc.recoveryCtx, svc.recoveryCancel = context.WithCancel(ctx)
@@ -366,9 +352,6 @@ func NewWithLoggers(ctx context.Context, cfg Config, loggers Loggers) (*Service,
 func (cfg Config) Validate() error {
 	var errs []error
 	if err := cfg.ProposalAuth.validate(); err != nil {
-		errs = append(errs, err)
-	}
-	if err := cfg.LifecycleAuth.Validate(); err != nil {
 		errs = append(errs, err)
 	}
 	if cfg.ChannelID == "" {
@@ -434,10 +417,9 @@ func (s *Service) Run(ctx context.Context) error {
 func (s *Service) RegisterService(servers serve.Servers) {
 	peer.RegisterEndorserServer(servers.GRPC, s)
 	gateway.RegisterGatewayServer(servers.GRPC, s)
-	lifecycle.RegisterLifecycleServer(servers.GRPC, s.lifecycleServer())
 	healthgrpc.RegisterHealthServer(servers.GRPC, health.NewServer())
 	reflection.Register(servers.GRPC)
-	s.logger.Infof("orchestrator gRPC ProcessProposal, Gateway Evaluate/Endorse/Submit/CommitStatus/ChaincodeEvents and lifecycle services registered")
+	s.logger.Infof("orchestrator gRPC ProcessProposal, Gateway Evaluate/Endorse/Submit/CommitStatus/ChaincodeEvents services registered")
 }
 
 // Close closes outbound connections held by the orchestrator.
@@ -466,24 +448,6 @@ func (s *Service) Close() error {
 		errs = append(errs, s.remotes.Close())
 	}
 	return errors.Join(errs...)
-}
-
-// RemotePeers implements lifecycle.RemotePeerProvider.
-func (s *Service) RemotePeers(ctx context.Context, req lifecycle.RemotePeerRequest) ([]lifecycle.RemotePeer, error) {
-	if s == nil || s.remotes == nil {
-		return nil, nil
-	}
-	requesterMSPID := req.RequesterMSP
-	if requesterMSPID == "" && s.cfg.Identity != nil {
-		requesterMSPID = s.cfg.Identity.MspID
-	}
-	return s.remotes.RemotePeers(ctx, remoteOrchestratorResolveRequest{
-		RequesterMSPID:   requesterMSPID,
-		ChannelID:        s.cfg.ChannelID,
-		ChaincodeName:    req.Definition.Name,
-		ChaincodeVersion: req.Definition.Version,
-		Sequence:         req.Definition.Sequence,
-	})
 }
 
 // ProcessProposal accepts an MSP-signed Fabric proposal from the client.
@@ -598,9 +562,6 @@ func (s *Service) EndorseOnly(ctx context.Context, req InvocationRequest) (helpe
 	if err != nil {
 		return helperExecutionResult{}, err
 	}
-	if _, err := s.validateInitState(ctx, req, namespace, GRPCOperationEndorse); err != nil {
-		return helperExecutionResult{}, err
-	}
 	policy, err := s.resolveNamespacePolicy(ctx, namespace)
 	if err != nil {
 		return helperExecutionResult{}, fmt.Errorf("resolve namespace policy: %w", err)
@@ -669,14 +630,7 @@ func (s *Service) Execute(ctx context.Context, req InvocationRequest, submit boo
 		return out, nil
 	}
 
-	var afterCommit func(context.Context) error
-	if req.IsInit && result.InitDefinition != nil {
-		def := *result.InitDefinition
-		afterCommit = func(commitCtx context.Context) error {
-			return s.markInitializedAfterCommit(commitCtx, def)
-		}
-	}
-	return s.submitAndWaitFinality(ctx, result.Endorsement, out, result.Local.TxID, record, afterCommit)
+	return s.submitAndWaitFinality(ctx, result.Endorsement, out, result.Local.TxID, record)
 }
 
 func (s *Service) prepareInvocation(req InvocationRequest) (string, [][]byte, error) {
@@ -1186,9 +1140,6 @@ func (s *Service) Evaluate(ctx context.Context, request *gateway.EvaluateRequest
 	if req.IsInit {
 		return nil, status.Error(codes.InvalidArgument, "initialization cannot be evaluated")
 	}
-	if _, err := s.validateInitState(ctx, req, req.Namespace, GRPCOperationQuery); err != nil {
-		return nil, status.Error(codes.FailedPrecondition, err.Error())
-	}
 	localOnly := false
 	for _, value := range metadata.ValueFromIncomingContext(ctx, gatewayEvaluateLocalOnly) {
 		if value != "true" {
@@ -1309,10 +1260,6 @@ func (s *Service) Submit(ctx context.Context, request *gateway.SubmitRequest) (_
 	if definition.Version != prepared.Binding.ChaincodeVersion || definition.Sequence != prepared.Binding.Sequence {
 		return nil, status.Error(codes.FailedPrecondition, "endorsed lifecycle revision is no longer active; obtain a fresh endorsement")
 	}
-	initDefinition, err := s.validateInitState(ctx, req, req.Namespace, GRPCOperationEndorse)
-	if err != nil {
-		return nil, status.Error(codes.FailedPrecondition, err.Error())
-	}
 	if err := s.validateSubmissionEndorsements(ctx, prepared); err != nil {
 		if ctx.Err() != nil {
 			return nil, status.FromContextError(ctx.Err()).Err()
@@ -1333,12 +1280,7 @@ func (s *Service) Submit(ctx context.Context, request *gateway.SubmitRequest) (_
 	out.IdempotencyKey = req.ClientTxID
 	defer func() { s.idempotency.complete(record, out, err) }()
 	s.idempotency.markExecuted(record, req.ClientTxID)
-	var afterCommit func(context.Context) error
-	if initDefinition != nil {
-		definition := *initDefinition
-		afterCommit = func(ctx context.Context) error { return s.markInitializedAfterCommit(ctx, definition) }
-	}
-	out, err = s.submitTransaction(ctx, prepared.Endorsement, out, req.ClientTxID, record, afterCommit)
+	out, err = s.submitTransaction(ctx, prepared.Endorsement, out, req.ClientTxID, record)
 	if err != nil {
 		return nil, submissionRPCError(ctx, err)
 	}

@@ -4,7 +4,7 @@ This repository runs Go Fabric chaincode using supported shim APIs as an externa
 chaincode service, preserving its business logic and committing state changes
 through Fabric-X.
 
-The default demo starts two application organizations, installs and initializes
+The default demo starts two application organizations, deploys
 a chaincode definition, and collects endorsements from both organizations.
 It submits through the custom client and Go Gateway SDK, waits for finality,
 and dumps their committed blocks.
@@ -28,9 +28,8 @@ inspected with `bin/block-dump`.
 - Two-organization endorsement for namespace `1`
 - Original client proposal signature/MSP verification and invocation permissions
 - Go Fabric Gateway SDK Evaluate, Endorse, Submit, CommitStatus, and ChaincodeEvents using `<name>:<namespace>` routing
-- Lifecycle folder-based install, approve, readiness, commit, query, and init gate
-- Lifecycle commit markers written as Fabric-X transactions
-- Committed lifecycle definitions reloaded from the ledger after restart
+- Unsigned chaincode deployment export with native fxconfig administrator endorsement and submission
+- Ledger-backed active definitions, startup reconstruction and lazy upgrade refresh
 - Static or resolver-based CCAAS endpoint lookup
 - Static or resolver-based remote orchestrator lookup
 - Multiple orchestrator candidates per organization
@@ -41,7 +40,7 @@ inspected with `bin/block-dump`.
 - `CreateCompositeKey`, `SplitCompositeKey`
 - `shim.Success`, `shim.Error`, `shim.OK`, `shim.ERROR`
 - Named chaincode event through `SetEvent`
-- Fabric Samples Asset Transfer Basic through the Fabric Contract API and CCAAS
+- Fabric Samples Asset Transfer Events through the Fabric Contract API and CCAAS
 
 Range, rich, and history queries, private data, key-level endorsement, and
 chaincode-to-chaincode invocation are outside the current implementation. The
@@ -57,7 +56,7 @@ sample_external_resolver/    sample user-owned resolver service
 cmd/block-dump/              readable committed block dump
 cmd/rws-smoke/               low-level Fabric-X RW-set smoke client
 scripts/                     build, setup, start, stop, reset helpers
-fxconfig/                    namespace setup configs for fxconfig
+fxconfig/                    namespace and chaincode deployment configs for fxconfig
 networkconfig/               crypto and channel config inputs
 committerconfig/             Fabric-X committer configs
 ordererconfig/               Arma orderer configs
@@ -115,7 +114,7 @@ Run from the repository root:
 `create-namespace.sh` creates:
 
 ```text
-namespace 0: OR('org-0.member')
+namespace 0: AND('org-0.admin','org-1.admin') (deployment records)
 namespace 1: AND('org-0.member','org-1.member')
 namespace 2: threshold policy bound to the org0 client certificate
 ```
@@ -126,6 +125,7 @@ Namespace setup uses the administrator signing identities from
 to the repository root. The script and manual commands use these files directly:
 
 ```bash
+export FABRIC_LOGGING_SPEC=error
 ./bin/fxconfig namespace list --config fxconfig/admin-org0.yaml
 ./bin/fxconfig namespace list --config fxconfig/admin-org1.yaml
 ```
@@ -170,11 +170,10 @@ demo chaincodes/namespaces. Each remote endorser verifies the original client
 independently. See [proposal authentication](docs/architecture.md#proposal-authentication)
 for narrower permissions and the distinction from mTLS.
 
-Lifecycle permissions use the same MSP trust with a separate `lifecycle-auth`
-configuration. The supplied admin identities authorize installation and
-organizational approval; commitment and queries use their configured policies.
-The sample configurations already include these settings. See
-[lifecycle permissions](docs/lifecycle.md#authentication-and-permissions).
+Deployment authorization is enforced by namespace `0`'s administrator policy.
+The same root-level `fxconfig/admin-org*.yaml` configurations are used for
+unsigned preparation, endorsement and submission. See
+[deployment authorization](docs/lifecycle.md#administrator-authorization).
 
 Use five service terminals and one client terminal. Run each service block from
 the repository root.
@@ -230,40 +229,38 @@ Useful ports:
 6022   Arma router
 ```
 
-## 4. Install, Approve, Commit
+## 4. Deploy The Chaincode
 
-Open Terminal 6 at the repository root. Install directly from the CCAAS metadata
-directory; no separate package file is needed. Keep this terminal in
-`compatibility_service` for the following client commands.
+Open Terminal 6 at the repository root. Prepare one unsigned artifact and let
+both administrators endorse that same file:
 
 ```bash
 export FABRIC_LOGGING_SPEC=error
+
+# 1. Generate one unsigned deployment artifact
+./compatibility_service/bin/orchestrator lifecycle install -c fxconfig/admin-org0.yaml -n sample -v 1.0 --sequence 1 --output artifacts/deployments/sample/unsigned.json
+
+# 2. Org0 endorses it
+./bin/fxconfig tx endorse artifacts/deployments/sample/unsigned.json --config fxconfig/admin-org0.yaml --output artifacts/deployments/sample/org0.json
+
+# 3. Org1 endorses the same unsigned artifact
+./bin/fxconfig tx endorse artifacts/deployments/sample/unsigned.json --config fxconfig/admin-org1.yaml --output artifacts/deployments/sample/org1.json
+
+# 4. Merge both endorsements
+./bin/fxconfig tx merge artifacts/deployments/sample/org0.json artifacts/deployments/sample/org1.json --output artifacts/deployments/sample/merged.json
+
+# 5. Submit and wait for COMMITTED
+./bin/fxconfig tx submit artifacts/deployments/sample/merged.json --config fxconfig/admin-org0.yaml --wait
+
 cd compatibility_service
-
-./bin/orchestrator lifecycle install -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 --path ../sample_external_chaincode/cc_go/org0_sample --label org0_sample_1
-./bin/orchestrator lifecycle install -c sampleconfig/admin-org1.yaml --host 127.0.0.1:9202 --path ../sample_external_chaincode/cc_go/org1_sample --label org1_sample_1
-
-ORG0_PKG=$(./bin/orchestrator lifecycle queryinstalled -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 | awk -F= '/^package_id=org0_sample_1:/{print $2}')
-ORG1_PKG=$(./bin/orchestrator lifecycle queryinstalled -c sampleconfig/admin-org1.yaml --host 127.0.0.1:9202 | awk -F= '/^package_id=org1_sample_1:/{print $2}')
-
-./bin/orchestrator lifecycle approveformyorg -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 -n sample -v 1.0 --sequence 1 --package-id "$ORG0_PKG" --init-required
-./bin/orchestrator lifecycle approveformyorg -c sampleconfig/admin-org1.yaml --host 127.0.0.1:9202 -n sample -v 1.0 --sequence 1 --package-id "$ORG1_PKG" --init-required
-
-./bin/orchestrator lifecycle checkcommitreadiness -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 -n sample -v 1.0 --sequence 1 --init-required
-
-./bin/orchestrator lifecycle commit -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 -n sample -v 1.0 --sequence 1 --init-required
-
-./bin/orchestrator lifecycle querycommitted -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 
-./bin/orchestrator lifecycle querycommitted -c sampleconfig/admin-org1.yaml --host 127.0.0.1:9202 
-
-
-./bin/client invoke -c sampleconfig/client.yaml --namespace 1 -n sample --is-init '{"Function":"initialize","Args":["asset-init-demo","value-init-demo"]}'
 ```
 
-This sequence assumes a fresh ledger. If `sample` is already committed, continue
-with invocation or use the upgrade example below. Repeating sequence `1` is not
-a new deployment. Installed packages and approvals are held in each running
-Orchestrator; restarting it clears that local information.
+The Orchestrator is not contacted during `install`; it only reads the Query
+Service. Expect `Transaction status: COMMITTED` from `fxconfig` before invoking.
+Definitions load at startup and refresh lazily, so the running Orchestrators
+need no separate approval, commit RPC or Init transaction. This example assumes
+a fresh ledger. For an existing definition use the next sequence instead.
+See [deployment details](docs/lifecycle.md) for policies, ledger keys and migration.
 
 ## 5. Invoke Compat-v3
 
@@ -323,7 +320,7 @@ and private-data events are not exposed; chaincode events use Gateway's separate
 `ChaincodeEvents` subscription below.
 
 The custom `bin/client` exposes `query` and `invoke` through ProcessProposal.
-The SDK binary exposes four separate operations:
+The SDK binary exposes these commands:
 
 | Command | Behavior |
 |---|---|
@@ -331,6 +328,7 @@ The SDK binary exposes four separate operations:
 | `endorse` | Execute and endorse, then save an unsigned SDK prepared transaction |
 | `submit` | Load that file, sign as its original client, and return an ordering acknowledgment |
 | `commitstatus` | Query or wait for a final outcome using the transaction ID |
+| `events` | Stream committed chaincode events, with optional block replay and checkpoint resume |
 
 From `compatibility_service`, run the write stages separately:
 
@@ -359,8 +357,8 @@ status request can use another authorized reader's configuration.
 invalid transaction prints its validation code with `successful: false` and a
 nonzero exit code. `-n`, `--namespace`, and `--target-orgs` apply to Evaluate and
 Endorse; the active definition supplies the version.
-`endorse --is-init` calls `Init()` for an uninitialized, init-required definition;
-submit its prepared transaction and check finality with the same commands above.
+`endorse --is-init` optionally dispatches to the shim `Init()` method. The
+application owns initialization rules; there is no lifecycle Init gate or marker.
 
 The SDK CLI constructs Gateway contract name `sample:1` and returns the original
 chaincode payload. In an application using the Go Gateway SDK:
@@ -476,166 +474,130 @@ It also has both organization signatures and contains the write
 
 ## Optional: Upgrade The Compat-v3 Definition
 
-Keep the same chaincode name and application namespace. After the sequence-1
-workflow above, approve and commit sequence `2` with version `2.0`. This example
-reuses the installed runtimes and does not require initialization again:
-
-Run from `compatibility_service` in Terminal 6:
+Keep the same name and application namespace. Configure the sample resolver to
+serve version `2.0` (restart Terminal 3 with `-version 2.0` added to its command),
+then run from the repository root:
 
 ```bash
-./bin/orchestrator lifecycle approveformyorg -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 -n sample -v 2.0 --sequence 2 --package-id "$ORG0_PKG"
-./bin/orchestrator lifecycle approveformyorg -c sampleconfig/admin-org1.yaml --host 127.0.0.1:9202 -n sample -v 2.0 --sequence 2 --package-id "$ORG1_PKG"
-./bin/orchestrator lifecycle checkcommitreadiness -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 -n sample -v 2.0 --sequence 2
-./bin/orchestrator lifecycle commit -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 -n sample -v 2.0 --sequence 2
-./bin/orchestrator lifecycle querycommitted -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 -n sample
+./compatibility_service/bin/orchestrator lifecycle install -c fxconfig/admin-org0.yaml -n sample -v 2.0 --sequence 2 --output artifacts/deployments/sample-v2/unsigned.json
+
+./bin/fxconfig tx endorse artifacts/deployments/sample-v2/unsigned.json --config fxconfig/admin-org0.yaml --output artifacts/deployments/sample-v2/org0.json
+./bin/fxconfig tx endorse artifacts/deployments/sample-v2/unsigned.json --config fxconfig/admin-org1.yaml --output artifacts/deployments/sample-v2/org1.json
+./bin/fxconfig tx merge artifacts/deployments/sample-v2/org0.json artifacts/deployments/sample-v2/org1.json --output artifacts/deployments/sample-v2/merged.json
+./bin/fxconfig tx submit artifacts/deployments/sample-v2/merged.json --config fxconfig/admin-org0.yaml --wait
+
+cd compatibility_service
 ./bin/client query -c sampleconfig/client.yaml --namespace 1 -n sample '{"Function":"get","Args":["asset-multiorg-v3"]}'
 ./bin/client invoke -c sampleconfig/client.yaml --namespace 1 -n sample '{"Function":"compat-v3","Args":["asset-multiorg-v3","value-after-upgrade","asset-multiorg-v3-delete"]}' | tee ../runtime/compatibility_service/compatv3-result.json
 ```
 
-The committed definition reports version `2.0`, sequence `2`. The query still
-returns `value-multiorg-v3`; the invocation reports that previous committed value
-and then updates it. Inspect the new block using step 7. Client calls do not need
-a version flag. The next definition update uses sequence `3`, regardless of its
-version label. See [lifecycle metadata migration](docs/lifecycle.md#commit) when
-upgrading a ledger created with the earlier `name:version` prototype.
+The query reads the existing application state. The invocation uses version
+`2.0`, sequence `2` and reports the previous value before updating it. Client
+calls do not need a version flag. The next update uses sequence `3`, regardless
+of its version label. New runtime bindings must be configured in discovery;
+there is no installed-package fallback.
 
-The sample resolver defaults to version `1.0`. Existing approved package
-bindings keep these Orchestrators working after this upgrade. Before starting
-a fresh Orchestrator that needs dynamic chaincode resolution, restart the
-resolver with `-version 2.0`, as described in the candidate-routing example.
+## Optional: Fabric Samples Asset Transfer Events
 
-## Optional: Fabric Samples Asset Transfer
-
-This runs the actual Go [Asset Transfer Basic contract](sample_external_chaincode/asset_transfer/README.md)
-from Fabric Samples, with unchanged business logic. A small launcher serves
-the Fabric Contract API chaincode through CCAAS.
-
-Use the network and service setup in steps 1–3 above. The sample orchestrator
-configs already route the committed `asset-transfer` definition to the two endpoints below; restart
-the orchestrators if they were started before this configuration was added.
-The existing resolver and compatibility sample can continue running.
-
-Start two additional service terminals, each from the repository root:
+The sample launcher runs the unchanged Go
+[Asset Transfer Events contract](sample_external_chaincode/asset_transfer/README.md).
+The default Orchestrator YAML maps `asset-transfer-events` version `1.0` to these
+organization-local runtimes. Start each in its own terminal from the repository:
 
 ```bash
-# org0 asset-transfer CCAAS
 cd sample_external_chaincode
-./bin/asset-transfer-chaincode -ccid asset-transfer -address 127.0.0.1:10001
+./bin/asset-transfer-chaincode -ccid asset-transfer-events -address 127.0.0.1:10001
 ```
 
 ```bash
-# org1 asset-transfer CCAAS
 cd sample_external_chaincode
-./bin/asset-transfer-chaincode -ccid asset-transfer -address 127.0.0.1:10002
+./bin/asset-transfer-chaincode -ccid asset-transfer-events -address 127.0.0.1:10002
 ```
 
-Run the normal lifecycle commands from `compatibility_service` in the client
-terminal. Package IDs are taken from each install result, so existing sample
-packages do not affect which package is approved:
+With the network, resolver and Orchestrators running from steps 1–3, deploy from
+the repository root. This example creates a fresh definition at sequence `1`.
+Namespace `0` must use `AND('org-0.admin','org-1.admin')`; application transactions
+continue to use namespace `1`.
 
 ```bash
 export FABRIC_LOGGING_SPEC=error
-mkdir -p ../runtime/compatibility_service/asset-transfer
 
-./bin/orchestrator lifecycle install -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 --path ../sample_external_chaincode/cc_go/org0_asset_transfer --label org0_asset_transfer_1 | tee ../runtime/compatibility_service/asset-transfer/install-org0.txt
-./bin/orchestrator lifecycle install -c sampleconfig/admin-org1.yaml --host 127.0.0.1:9202 --path ../sample_external_chaincode/cc_go/org1_asset_transfer --label org1_asset_transfer_1 | tee ../runtime/compatibility_service/asset-transfer/install-org1.txt
+# 1. Generate one unsigned deployment artifact
+./compatibility_service/bin/orchestrator lifecycle install -c fxconfig/admin-org0.yaml -n asset-transfer-events -v 1.0 --sequence 1 --output artifacts/deployments/asset-transfer-events/unsigned.json
 
-ORG0_ASSET_PKG=$(awk -F= '/^package_id=/{print $2; exit}' ../runtime/compatibility_service/asset-transfer/install-org0.txt)
-ORG1_ASSET_PKG=$(awk -F= '/^package_id=/{print $2; exit}' ../runtime/compatibility_service/asset-transfer/install-org1.txt)
+# 2. Org0 endorses it
+./bin/fxconfig tx endorse artifacts/deployments/asset-transfer-events/unsigned.json --config fxconfig/admin-org0.yaml --output artifacts/deployments/asset-transfer-events/org0.json
 
-./bin/orchestrator lifecycle approveformyorg -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 -n asset-transfer -v 1.0 --sequence 1 --package-id "$ORG0_ASSET_PKG"
-./bin/orchestrator lifecycle approveformyorg -c sampleconfig/admin-org1.yaml --host 127.0.0.1:9202 -n asset-transfer -v 1.0 --sequence 1 --package-id "$ORG1_ASSET_PKG"
+# 3. Org1 endorses the same unsigned artifact
+./bin/fxconfig tx endorse artifacts/deployments/asset-transfer-events/unsigned.json --config fxconfig/admin-org1.yaml --output artifacts/deployments/asset-transfer-events/org1.json
 
-./bin/orchestrator lifecycle checkcommitreadiness -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 -n asset-transfer -v 1.0 --sequence 1
-./bin/orchestrator lifecycle commit -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 -n asset-transfer -v 1.0 --sequence 1
+# 4. Merge both endorsements
+./bin/fxconfig tx merge artifacts/deployments/asset-transfer-events/org0.json artifacts/deployments/asset-transfer-events/org1.json --output artifacts/deployments/asset-transfer-events/merged.json
 
-./bin/orchestrator lifecycle querycommitted -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 -n asset-transfer -v 1.0
-./bin/orchestrator lifecycle querycommitted -c sampleconfig/admin-org1.yaml --host 127.0.0.1:9202 -n asset-transfer -v 1.0
+# 5. Submit and wait for COMMITTED
+./bin/fxconfig tx submit artifacts/deployments/asset-transfer-events/merged.json --config fxconfig/admin-org0.yaml --wait
 ```
 
-Expect `ledger_status=COMMITTED` from lifecycle commitment and a committed
-definition on both organizations. This records the definition in lifecycle
-namespace `0`; application state goes into the existing two-organization
-namespace `1` when invoked below.
+Continue once `fxconfig` prints `Transaction status: COMMITTED`. Both organizations
+sign the same artifact; runtime addresses remain in discovery configuration.
 
-Create an asset owned by Alice, query it, then transfer it to Bob:
+Keep an event listener open in another terminal:
 
 ```bash
-ASSET_ID="asset-transfer-$(date +%s)"
-printf '%s\n' "$ASSET_ID" > ../runtime/compatibility_service/asset-transfer/asset-id.txt
-
-./bin/client invoke -c sampleconfig/client.yaml --namespace 1 -n asset-transfer "{\"Function\":\"CreateAsset\",\"Args\":[\"$ASSET_ID\",\"blue\",\"5\",\"Alice\",\"300\"]}" | tee ../runtime/compatibility_service/asset-transfer/create-result.json
-
-./bin/client query -c sampleconfig/client.yaml --namespace 1 -n asset-transfer "{\"Function\":\"ReadAsset\",\"Args\":[\"$ASSET_ID\"]}"
-
-./bin/client invoke -c sampleconfig/client.yaml --namespace 1 -n asset-transfer "{\"Function\":\"TransferAsset\",\"Args\":[\"$ASSET_ID\",\"Bob\"]}" | tee ../runtime/compatibility_service/asset-transfer/transfer-result.json
-
-./bin/client query -c sampleconfig/client-org1.yaml --namespace 1 -n asset-transfer "{\"Function\":\"ReadAsset\",\"Args\":[\"$ASSET_ID\"]}" | tee ../runtime/compatibility_service/asset-transfer/read-after-transfer.json
+cd compatibility_service
+./bin/gateway_client events -c sampleconfig/client.yaml --namespace 1 -n asset-transfer-events --start-block 0
 ```
 
-Both invoke results must show `submitted: true` and
-`commit_status: "COMMITTED"`. `TransferAsset` returns the previous owner,
-`Alice`; the final query through org1 must show `"Owner":"Bob"`.
-
-Inspect and save the actual transfer block in a separate terminal at the
-repository root:
+From the repository root in the client terminal, run the same application
+commands as before:
 
 ```bash
-export FABRIC_LOGGING_SPEC=error
-txid=$(python3 -c 'import json; print(json.load(open("runtime/compatibility_service/asset-transfer/transfer-result.json"))["tx_id"])')
-./bin/block-dump -artifacts ./artifacts -txid "$txid" | tee runtime/compatibility_service/asset-transfer/transfer-block.txt
-./bin/block-dump -artifacts ./artifacts -txid "$txid" -raw-json | sed '1d' > runtime/compatibility_service/asset-transfer/transfer-block.json
+cd compatibility_service
+
+mkdir -p ../runtime/compatibility_service/temp
+
+# Endorse CreateAsset
+./bin/gateway_client endorse -c sampleconfig/client.yaml --namespace 1 -n asset-transfer-events --output ../runtime/compatibility_service/temp/tx.pb '{"Function":"CreateAsset","Args":["asset1","blue","10","Sam","100"]}'
+
+# Submit
+./bin/gateway_client submit -c sampleconfig/client.yaml ../runtime/compatibility_service/temp/tx.pb
+
+# Copy the transaction ID printed by Submit.
+TX_ID='PASTE_CREATE_TX_ID_HERE'
+
+# Check commitment
+./bin/gateway_client commitstatus -c sampleconfig/client.yaml --tx-id "$TX_ID"
+
+# Read asset1
+./bin/gateway_client evaluate -c sampleconfig/client.yaml --namespace 1 -n asset-transfer-events '{"Function":"ReadAsset","Args":["asset1"]}'
+
+# Create asset2 using the custom client
+./bin/client invoke -c sampleconfig/client.yaml --namespace 1 -n asset-transfer-events '{"Function":"CreateAsset","Args":["asset2","red","5","Brad","400"]}'
+
+# Transfer asset1
+./bin/client invoke -c sampleconfig/client.yaml --namespace 1 -n asset-transfer-events '{"Function":"TransferAsset","Args":["asset1","Alice"]}'
 ```
 
-The dump shows two endorsers (`org-0` and `org-1`), a read-write entry for your
-asset containing `"Owner":"Bob"`, and metadata containing `TransferAsset`
-and the returned previous owner. The upstream contract does not emit events.
-`GetAllAssets` remains unsupported because it requires a range query; use
-`ReadAsset` to query an exact key.
+The listener receives `CreateAsset` and `TransferAsset` events after successful
+commitment. `ReadAsset` returns the exact key without submitting a transaction.
+Use a new asset ID for another run. The committed definition and application
+state remain usable after an Orchestrator restart through discovery.
 
-For another run, use a new `ASSET_ID`. Committed definitions are restored from
-the ledger after an orchestrator restart; installed packages and approvals are
-not restored. The asset-transfer static resolver entries still locate its
-runtimes, so this demo can continue invoking the committed definition without
-another install, approval, or commitment. Reinstalling and approving the exact
-committed definition can restore its org-local package binding. Committing an
-upgrade requires the current sequence plus one, even when the version changes.
+## Optional: Application Initialization
 
-## Optional: Init-Required Lifecycle
-
-This example creates a separate logical definition, `sample-init`, using the
-existing sample runtimes and installed packages.
-
-Use `--init-required` to block normal invoke/query until one init transaction
-commits and its initialized marker is confirmed. `--is-init` calls the actual
-chaincode `Init()` entry point. The sample's `Init()` accepts `initialize` with a
-key and value to store. The current Fabric-X Committer requires at least one
-write in each transaction namespace, so a no-op `Init()` cannot commit.
-
-Run from `compatibility_service` in Terminal 6:
+`Initialize` and `InitLedger` are ordinary chaincode functions. Deployment does
+not require a special initialization transaction. If a chaincode instead uses
+the shim `Init()` entry point, the custom client's `--is-init` or Gateway
+`endorse --is-init` flag can dispatch to it. For the sample runtime, run from
+the repository root in the client terminal:
 
 ```bash
-ORG0_PKG=$(./bin/orchestrator lifecycle queryinstalled -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 | awk -F= '/^package_id=org0_sample_1:/{print $2}')
-ORG1_PKG=$(./bin/orchestrator lifecycle queryinstalled -c sampleconfig/admin-org1.yaml --host 127.0.0.1:9202 | awk -F= '/^package_id=org1_sample_1:/{print $2}')
-./bin/orchestrator lifecycle approveformyorg -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 -n sample-init -v 1.0 --sequence 1 --package-id "$ORG0_PKG" --init-required
-./bin/orchestrator lifecycle approveformyorg -c sampleconfig/admin-org1.yaml --host 127.0.0.1:9202 -n sample-init -v 1.0 --sequence 1 --package-id "$ORG1_PKG" --init-required
-./bin/orchestrator lifecycle checkcommitreadiness -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 -n sample-init -v 1.0 --sequence 1 --init-required
-./bin/orchestrator lifecycle commit -c sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 -n sample-init -v 1.0 --sequence 1 --init-required
-./bin/client invoke -c sampleconfig/client.yaml --namespace 1 -n sample-init --is-init '{"Function":"initialize","Args":["asset-init-demo","value-init-demo"]}'
-./bin/client invoke -c sampleconfig/client.yaml --namespace 1 -n sample-init '{"Function":"compat-v3","Args":["asset-after-init","value-after-init","asset-after-init-delete"]}'
+cd compatibility_service
+./bin/client invoke -c sampleconfig/client.yaml --namespace 1 -n sample --is-init '{"Function":"initialize","Args":["asset-init-demo","value-init-demo"]}'
 ```
 
-To initialize through the Gateway CLI instead, replace the custom client's
-`invoke --is-init` command above with these three stages before the ordinary
-invocation. Use one initialization path per definition sequence:
-
-```bash
-mkdir -p ../runtime/compatibility_service/gateway-client
-./bin/gateway_client endorse -c sampleconfig/client.yaml --namespace 1 -n sample-init --is-init --output ../runtime/compatibility_service/gateway-client/init.pb '{"Function":"initialize","Args":["asset-init-demo","value-init-demo"]}'
-./bin/gateway_client submit -c sampleconfig/client.yaml ../runtime/compatibility_service/gateway-client/init.pb | tee ../runtime/compatibility_service/gateway-client/init-submission.json
-SDK_INIT_TX_ID=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["tx_id"])' < ../runtime/compatibility_service/gateway-client/init-submission.json)
-./bin/gateway_client commitstatus -c sampleconfig/client.yaml --tx-id "$SDK_INIT_TX_ID"
-```
+This writes application state only. It creates no lifecycle marker and does not
+enforce once-per-sequence execution; the application owns that behavior.
 
 ## Optional: Multi-Orchestrator Candidate Routing
 
@@ -647,12 +609,13 @@ cd compatibility_service
 ```
 
 In another terminal at the repository root, restart the sample resolver with
-org0 candidates in priority order. Set `SAMPLE_VERSION=2.0` if you ran the
-upgrade example; a fresh Orchestrator needs resolution for the active version.
+org0 candidates in priority order. The command below follows the earlier upgrade
+to version `2.0`. Use `SAMPLE_VERSION=1.0` if you skipped that upgrade; a fresh
+Orchestrator needs resolution for the active version.
 
 ```bash
 cd sample_external_resolver
-SAMPLE_VERSION=1.0
+SAMPLE_VERSION=2.0
 pkill -f 'sample-resolver.*127.0.0.1:9300' || true
 ./bin/sample-resolver -listen 127.0.0.1:9300 -tls-mode mtls -tls-cert ../artifacts/peerOrganizations/peer-org-0/peers/helper.peer-org-0/tls/server.crt -tls-key ../artifacts/peerOrganizations/peer-org-0/peers/helper.peer-org-0/tls/server.key -client-ca ../artifacts/peerOrganizations/peer-org-0/tlsca/tlsca.peer-org-0-cert.pem,../artifacts/peerOrganizations/peer-org-1/tlsca/tlsca.peer-org-1-cert.pem -version "$SAMPLE_VERSION" -org0-orchestrator 127.0.0.1:9103,127.0.0.1:9102
 ```
@@ -716,7 +679,7 @@ go test -tags=e2e ./integration/e2e -run '^TestLifecycleUpgradeUsesNameAndSequen
 It commits versions `1.0`, `2.0`, and `2.1` at sequences `1`, `2`, and `3`, invokes
 without a client version flag, verifies preserved state and both endorsements,
 and checks startup hydration. Results and the actual block are saved under
-`runtime/compatibility_service/lifecycle-upgrade/`.
+`runtime/compatibility_service/deployment-upgrade/<chaincode-name>/`.
 
 To verify the Gateway SDK, its CLI command, binary responses, remote targeting,
 authorization, and evaluation without ledger updates:
@@ -728,7 +691,7 @@ go test -tags=e2e ./integration/e2e -run '^TestGatewayEvaluateSDK$' -count=1 -v
 The test commits its setup data, then verifies that all evaluations leave the
 ledger height unchanged. It also restarts both Orchestrators and both CCaaS
 services on the same ports, reuses the SDK connection, and checks definition
-reload and static endpoint resolution without reinstalling packages. Its report is saved under
+reload and static endpoint resolution from committed deployment state. Its report is saved under
 `runtime/compatibility_service/gateway-evaluate/`.
 
 To verify Gateway endorsement, native signatures, SDK transaction parsing and
@@ -776,8 +739,9 @@ Orchestrator with CCaaS stopped:
 go test -tags=e2e ./integration/e2e -run '^TestGatewayChaincodeEventsSDK$' -count=1 -v
 ```
 
-This uses the existing `compat-v3` chaincode function and the normal folder
-installation lifecycle. Reports and both committed blocks are saved under
+This uses the existing `compat-v3` chaincode function and the normal unsigned
+deployment / `fxconfig` endorsement-and-submission workflow. Reports and both
+committed blocks are saved under
 `runtime/compatibility_service/gateway-events/`.
 
 The integration tests start their own orchestrators and CCAAS processes against
@@ -840,7 +804,7 @@ To reset ledger and orderer storage while preserving the generated crypto:
 ./scripts/create-namespace.sh
 ```
 
-Then repeat steps 3–6 with fresh service processes and sequence `1` approvals.
+Then repeat steps 3–6 with fresh service processes and sequence `1` deployment artifacts.
 The old client output files are only records of the previous run.
 
 For full cleanup, after stopping the host services:
@@ -856,8 +820,8 @@ and Go's shared dependency downloads remain available to other projects.
 
 ## Development Notes
 
-- Lifecycle installed packages are kept in memory inside each orchestrator.
-- Committed lifecycle definitions are written to Fabric-X ledger namespace `0`.
+- Runtime endpoints are resolved from static/dynamic organization-local configuration.
+- Administrator-endorsed deployment records are written to Fabric-X namespace `0`.
 - CCAAS and remote orchestrator endpoints are resolved lazily by static config
   or by the sample resolver.
 - The sample resolver accepts comma-separated `-org0-orchestrator` and

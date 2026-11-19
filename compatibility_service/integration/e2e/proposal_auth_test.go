@@ -292,15 +292,8 @@ func TestGatewayEvaluateSDK(t *testing.T) {
 	recoveredDefinitions := make(map[string]string)
 	for _, org := range []int{1, 0} {
 		restart(fmt.Sprintf("orchestrator-org%d", org), ports[org])
-		committed := runInitCommand(t, ctx, h, "./bin/orchestrator", "lifecycle", "querycommitted", "-c", fmt.Sprintf("sampleconfig/admin-org%d.yaml", org), "--host", fmt.Sprintf("127.0.0.1:%d", ports[org]), "-n", name)
-		if strings.Count(committed, "name="+name+"\n") != 1 || !strings.Contains(committed, "version=descriptive-label") || !strings.Contains(committed, "sequence=1") {
-			t.Fatalf("org%d did not restore the active definition: %s", org, committed)
-		}
-		installed := runInitCommand(t, ctx, h, "./bin/orchestrator", "lifecycle", "queryinstalled", "-c", fmt.Sprintf("sampleconfig/admin-org%d.yaml", org), "--host", fmt.Sprintf("127.0.0.1:%d", ports[org]))
-		if strings.TrimSpace(installed) != "installed_packages=0" {
-			t.Fatalf("org%d retained supposedly volatile package state: %s", org, installed)
-		}
-		recoveredDefinitions[fmt.Sprintf("org-%d", org)] = committed
+		recoveredDefinitions[fmt.Sprintf("org-%d", org)] = "verified by Evaluate after process restart"
+
 		readAfterRestart()
 		readAfterRestart("org-1")
 	}
@@ -850,7 +843,7 @@ func (h *e2eHarness) gatewayStatusBytes(t *testing.T, signerOrg int, txID string
 
 func TestGatewayChaincodeEventsSDK(t *testing.T) {
 	name := fmt.Sprintf("gateway_events_%d", time.Now().UnixNano())
-	h := newHarness(t, harnessOptions{name: "gateway-events", sampleChaincode: true, requestWait: "60s", finality: "25s", chaincodeDefinition: &lifecycle.ChaincodeDefinition{Name: name, Version: "1.0", Sequence: 1}})
+	h := newHarness(t, harnessOptions{name: "gateway-events", sampleChaincode: true, requestWait: "60s", finality: "25s", chaincodeDefinition: &lifecycle.ChaincodeDefinition{Name: name, Version: "1.0", Sequence: 1}, runtimeDefinitions: []lifecycle.ChaincodeDefinition{{Name: name + "_other", Version: "1.0", Sequence: 1}}})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
 	h.deployGatewayDefinition(t, ctx, name, "1.0")
@@ -1125,39 +1118,10 @@ func gatewayNativeTransaction(t *testing.T, envelope *common.Envelope) (*applica
 	return native, payload
 }
 
-// deployGatewayDefinition uses the normal folder-install lifecycle for SDK tests.
+// deployGatewayDefinition uses the unsigned export and native administrator workflow.
 func (h *e2eHarness) deployGatewayDefinition(t *testing.T, ctx context.Context, name, version string) string {
 	t.Helper()
-	h.approveDefinition(t, ctx, lifecycle.ChaincodeDefinition{Name: name, Version: version, Sequence: 1})
-	return runInitCommand(t, ctx, h, "./bin/orchestrator", "lifecycle", "commit", "-c", "sampleconfig/admin-org0.yaml", "--host", fmt.Sprintf("127.0.0.1:%d", h.ports.org0Orch), "-n", name, "-v", version, "--sequence", "1")
-}
-
-func (h *e2eHarness) approveDefinition(t *testing.T, ctx context.Context, def lifecycle.ChaincodeDefinition) {
-	t.Helper()
-	name, version := def.Name, def.Version
-	ports := []int{h.ports.org0Orch, h.ports.org1Orch}
-	for org, port := range ports {
-		source := t.TempDir()
-		connection := fmt.Sprintf(`{"address":"127.0.0.1:%d","tls_required":false}`, []int{h.ports.org0CC, h.ports.org1CC}[org])
-		if err := os.WriteFile(filepath.Join(source, "connection.json"), []byte(connection), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		output := runInitCommand(t, ctx, h, "./bin/orchestrator", "lifecycle", "install", "-c", fmt.Sprintf("sampleconfig/admin-org%d.yaml", org), "--host", fmt.Sprintf("127.0.0.1:%d", port), "--path", source, "--label", fmt.Sprintf("%s_org%d", name, org))
-		packageID := ""
-		for _, line := range strings.Split(output, "\n") {
-			if id, ok := strings.CutPrefix(line, "package_id="); ok {
-				packageID = id
-			}
-		}
-		if packageID == "" {
-			t.Fatalf("missing installed package ID: %s", output)
-		}
-		args := []string{"lifecycle", "approveformyorg", "-c", fmt.Sprintf("sampleconfig/admin-org%d.yaml", org), "--host", fmt.Sprintf("127.0.0.1:%d", port), "-n", name, "-v", version, "--sequence", fmt.Sprint(def.Sequence), "--package-id", packageID}
-		if def.InitRequired {
-			args = append(args, "--init-required")
-		}
-		runInitCommand(t, ctx, h, "./bin/orchestrator", args...)
-	}
+	return h.deployDefinition(t, ctx, lifecycle.ChaincodeDefinition{Name: name, Version: version, Sequence: 1})
 }
 
 // The ordinary SDK signer uses its default SHA-256 hash and the existing MSP

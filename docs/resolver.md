@@ -48,8 +48,8 @@ The current shim connector supports `tls_mode: none` for CCAAS endpoints.
 Version and sequence in this request come from the active committed definition,
 not from a client-selected historical version. Static entries may set
 `channel-id` to limit the mapping to one channel. Caches are scoped by channel,
-organization, name, and sequence. An installed package approved for the active
-sequence takes precedence over resolver lookup.
+organization, name, version, and sequence. All runtime bindings come from
+static or dynamic discovery; no installed-package fallback exists.
 
 ## Remote Orchestrator Resolution
 
@@ -93,10 +93,9 @@ Response:
 The compatibility layer tries candidates in order. If the first endpoint fails,
 it tries the next endpoint for the same MSP.
 
-This fallback applies to endorsement and targeted evaluation. Lifecycle
-coordination selects one instance per remote MSP; its instance-local approvals
-are not replicated among candidates. Keep lifecycle routing pointed at the
-instance holding that organization's approval.
+This fallback applies to endorsement and targeted evaluation. Deployment is
+submitted independently through `fxconfig`; there are no instance-local approvals
+to route or replicate.
 
 An endpoint returning an endorsement does not necessarily finish collection.
 The Orchestrator validates the actual signing certificate and namespace
@@ -109,7 +108,7 @@ To support policies requiring multiple signers in one organization, return
 instances configured with different signing certificates. Multiple endpoints
 using the same certificate count as one signer. Additional endpoints belonging
 to the initiating organization can be configured using its own MSP ID; they
-participate in endorsement collection and are skipped by lifecycle coordination.
+participate in endorsement collection. Deployment requires no lifecycle peer list.
 
 ## Routing Policy
 

@@ -56,7 +56,7 @@ payload chaincode IDs must agree. The signature is checked over the original
 bytes; parsing a qualified name never rewrites the signed proposal. Invocation
 permissions apply to the parsed name and namespace. Legacy custom-operation and
 namespace metadata do not override Gateway routing. Evaluation requires a
-committed definition and rejects initialization or an unmet init gate.
+committed definition and rejects shim Init dispatch on the evaluation path.
 
 The shared query execution uses the helper's invocation-local Query Service
 view. Gateway returns `EvaluateResponse.Result` as the original `peer.Response`,
@@ -84,8 +84,8 @@ receive only events from transactions that Fabric-X has committed successfully.
 
 Gateway `Endorse` shares proposal authentication and `<name>:<namespace>`
 routing with Evaluate. It requires a committed logical chaincode definition,
-resolves its active version and sequence, and checks the signed initialization
-intent against the lifecycle init gate.
+resolves its active version and sequence, and preserves signed shim dispatch
+intent. Initialization rules belong to the application.
 
 The shared `endorseInvocation` stage performs local execution, discovers remote
 Orchestrators, authenticates their native endorsements, and compares their
@@ -94,7 +94,7 @@ surrounds this stage with its existing duplicate detection and transaction
 tracking, then submits and observes finality. Gateway Endorse returns the
 prepared result without starting
 submission tracking, reconciling older pending transactions, or waiting for
-finality. Endorsing an Init transaction leaves the definition uninitialized.
+finality. Endorsement never modifies the deployment definition.
 Each helper closes its own Query Service view when its execution finishes.
 
 Without explicit organizations, the existing namespace policy planner selects
@@ -155,7 +155,7 @@ agree. Re-signing an altered wrapper with the client's key cannot replace the
 proposal hash or revision attested by the native endorsers.
 
 Before a new submission, the current lifecycle definition must match the signed
-revision and satisfy its Init gate. Submit verifies each namespace endorsement,
+revision. Submit verifies each namespace endorsement,
 rejects duplicate signing identities, and enforces the current native namespace
 policy, including when the client explicitly chose the endorsing organizations.
 Invalid submissions do not reserve their transaction IDs in the local store.
@@ -181,8 +181,7 @@ automatically resent. Later Invoke or Submit requests lazily reconcile pending
 records through the Query Service in a bounded asynchronous pass, without
 waiting for old work or returning older transactions in the current response.
 There is no periodic tracker. Confirmed finality removes the application record;
-any unfinished Init marker or mirror update has a separate small pending task.
-Submit itself does not mark Init complete merely because ordering acknowledged it.
+deployment metadata is unchanged by application finality.
 
 The store contains pending work only. It drops execution failures before submission
 and confirmed final outcomes, retaining responses temporarily only through references
@@ -238,7 +237,7 @@ The receiving Orchestrator needs no local endorsement or submission record,
 so historical status works after a restart or through another instance with
 the necessary trust and Query Service access. When a matching submitted local
 record exists and is available, confirmed finality refreshes that record and
-removes it after scheduling any unfinished Init bookkeeping. Status requests do
+removes it. Status requests do
 not execute or resubmit application transactions, create records for unrelated IDs, or reconcile
 other transactions. A timeout or cancellation returns a gRPC error and leaves
 the transaction's outcome unknown rather than marking it rejected.
@@ -334,7 +333,7 @@ client signed proposal
   -> original client signature and MSP trust verification
   -> normalize request
   -> authorize chaincode and native namespace
-  -> lifecycle/init validation
+  -> lazy committed-definition refresh and active revision selection
   -> namespace policy lookup from Query Service
   -> local helper execution
   -> remote helper execution through remote orchestrators when policy requires it
@@ -351,9 +350,9 @@ and chaincode name are preserved into the helper/shim path. Lifecycle selects th
 active definition by channel and name; helper decorations use its committed
 version and sequence without rewriting the signed client proposal.
 
-Proposal admission and lifecycle RPCs share MSP verification through
-`pkg/auth`; each keeps its own operation policies. Lifecycle configuration and
-signed coordination are described in [lifecycle permissions](lifecycle.md#authentication-and-permissions).
+Proposal admission uses MSP verification through `pkg/auth`. Deployment
+authorization is enforced by Fabric-X using the deployment namespace admin
+policy. See [chaincode deployment](lifecycle.md#administrator-authorization).
 
 ## Proposal Authentication
 
@@ -405,8 +404,8 @@ endorsement policy governing the resulting Fabric-X transaction.
 Missing or invalid trust/permission configuration prevents startup. Invalid
 client identities or signatures return gRPC `Unauthenticated`; authenticated
 clients without a matching permission return `PermissionDenied`. This
-verification belongs to the proposal API; lifecycle RPCs retain their separate
-signed-request verification.
+verification belongs to the proposal API. Deployment records use native
+namespace-policy validation after administrator endorsement with `fxconfig`.
 
 ## Helper State Semantics
 
@@ -498,8 +497,7 @@ and cannot be merged. Fabric-X still performs final policy and MVCC validation.
 Each Orchestrator signs using its configured `identity`. To provide two signers
 from the same organization, configure separate instances with different signing
 certificates and list their endpoints under that MSP using the existing static
-or dynamic resolver. Additional same-organization endpoints are excluded from
-cross-organization lifecycle RPCs.
+or dynamic resolver. Deployment does not use cross-Orchestrator lifecycle RPCs.
 
 ## Result Matching
 
@@ -526,11 +524,10 @@ timeouts, rejected subscriptions, query failures, and missing statuses do not
 establish a ledger outcome. That client request then ends and its notification
 subscription is canceled. That timeout starts no automatic checks.
 
-A later Invoke, Gateway Submit, or definition commit can trigger one asynchronous
+A later Invoke or Gateway Submit can trigger one asynchronous
 maintenance pass. New submissions never await that pass. At most one pass runs
 per instance, with no queued reruns or periodic polling. Each pass checks at most
-32 pending application transactions and advances at most 32 pending lifecycle
-operations, using a total budget of at most five seconds (also bounded by
+32 pending application transactions, using a total budget of at most five seconds (also bounded by
 `finality-timeout`). The status batch has a one-second maximum. Service shutdown
 cancels and joins the pass before closing its connections.
 
@@ -541,12 +538,23 @@ local information only while the pending record exists.
 
 A confirmed validation result supplies the status and block location to existing
 callers, then removes the record from the map. Only `COMMITTED` responses include
-chaincode events and trigger initialization bookkeeping. `COMPLETED` and `FAILED`
-are temporary states for response handoff, not retained history. A committed Init
-can leave a small lifecycle task for a missing marker, unknown marker finality,
-or outstanding organization mirrors. That task is removed when complete or
-superseded by a newer definition. Neither pending store survives process restart;
-startup still reconstructs definitions and initialized markers already on ledger.
+chaincode events. `COMPLETED` and `FAILED` are temporary states for response
+handoff, not retained history. Pending application records do not survive process
+restart. Deployment definitions are reconstructed from the ledger independently;
+there are no initialization markers, mirror updates or lifecycle recovery tasks.
+
+## Chaincode deployment
+
+The only public lifecycle command is `install`. It reads the current deployment
+state through the Query Service and emits an unsigned native transaction with
+definition, index and watermark writes. Administrators endorse the same artifact
+through `fxconfig`; Fabric-X validates its namespace policy and MVCC dependencies.
+Only committed records activate a definition. Each Orchestrator loads the registry
+at startup and refreshes it lazily before selecting a revision, including before
+Gateway Submit. Endpoints stay in organization-local discovery configuration.
+The cache keeps active definitions and current bindings, without historical
+packages, approvals or initialization state. See [deployment details](lifecycle.md).
+
 
 Queries use the same helper execution path but do not submit to the orderer and
 do not emit committed chaincode events.

@@ -281,6 +281,8 @@ type harnessOptions struct {
 	name                string
 	sampleChaincode     bool
 	chaincodeDefinition *lifecycle.ChaincodeDefinition
+	runtimeDefinitions  []lifecycle.ChaincodeDefinition
+	emptyDeployment     bool
 	disableOrg1         bool
 	org0Sleep           string
 	org1Sleep           string
@@ -308,6 +310,7 @@ type e2eHarness struct {
 	namespace           string
 	finalityProxy       *deferredFinalityService
 	chaincodeDefinition *lifecycle.ChaincodeDefinition
+	runtimeDefinitions  []lifecycle.ChaincodeDefinition
 	processes           map[string]*e2eProcess
 }
 
@@ -344,6 +347,16 @@ func newHarness(t *testing.T, opts harnessOptions) *e2eHarness {
 		ports:               nextPorts(),
 		proposalPolicy:      opts.proposalPolicy,
 		chaincodeDefinition: opts.chaincodeDefinition,
+	}
+
+	if h.chaincodeDefinition == nil {
+		h.chaincodeDefinition = &lifecycle.ChaincodeDefinition{Name: fmt.Sprintf("sample_%d", time.Now().UnixNano()), Version: "1.0", Sequence: 1}
+	}
+	h.runtimeDefinitions = append([]lifecycle.ChaincodeDefinition{*h.chaincodeDefinition}, opts.runtimeDefinitions...)
+	if opts.chaincodeDefinition == nil && !opts.emptyDeployment {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		h.deployDefinition(t, ctx, *h.chaincodeDefinition)
+		cancel()
 	}
 
 	logDir := filepath.Join(root, "runtime", "compatibility_service", "e2e")
@@ -398,17 +411,9 @@ func (h *e2eHarness) remoteOrg1Port(opts harnessOptions) int {
 func (h *e2eHarness) writeOrchestratorConfig(t *testing.T, dir string, org, serverPort, ccPort, remoteOrg, remotePort int, requestWait, finality string) string {
 	t.Helper()
 	path := filepath.Join(dir, fmt.Sprintf("orchestrator-org%d.yaml", org))
-	chaincodeConfig := fmt.Sprintf(`chaincode-service:
-  endpoint:
-    host: 127.0.0.1
-    port: %d
-  tls:
-    mode: none
-`, ccPort)
-	if def := h.chaincodeDefinition; def != nil {
-		chaincodeConfig = fmt.Sprintf(`chaincode-resolver:
-  static:
-    - channel-id: %s
+	chaincodeConfig := "chaincode-resolver:\n  static:\n"
+	for _, def := range h.runtimeDefinitions {
+		chaincodeConfig += fmt.Sprintf(`    - channel-id: %s
       msp-id: org-%d
       name: %s
       version: %q
@@ -533,24 +538,6 @@ proposal-auth:
 		h.artifact("peerOrganizations", "peer-org-1", "msp"),
 		h.proposalPolicy,
 	)
-	data += fmt.Sprintf(`
-lifecycle-auth:
-  policies:
-    install: "OR('org-%d.admin')"
-    queryinstalled: "OR('org-%d.admin')"
-    approveformyorg: "OR('org-%d.admin')"
-    checkcommitreadiness: "OR('org-0.member','org-1.member')"
-    commit: "OR('org-0.member','org-1.member')"
-    querycommitted: "OR('org-0.member','org-1.member')"
-  orchestrators:
-`, org, org, org)
-	for _, node := range []struct {
-		org  int
-		name string
-	}{{0, "orchestrator0"}, {0, "orchestrator0b"}, {1, "orchestrator1"}} {
-		cert := h.artifact("peerOrganizations", fmt.Sprintf("peer-org-%d", node.org), "peers", fmt.Sprintf("%s.peer-org-%d", node.name, node.org), "msp", "signcerts", fmt.Sprintf("%s.peer-org-%d-cert.pem", node.name, node.org))
-		data += fmt.Sprintf("    - msp-id: org-%d\n      cert-path: %s\n", node.org, cert)
-	}
 
 	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
 		t.Fatalf("write orchestrator config: %v", err)
@@ -697,8 +684,8 @@ func (h *e2eHarness) newSignedProposalAs(t *testing.T, nonce []byte, org int, cl
 			ChaincodeSpec: &peer.ChaincodeSpec{
 				Type: peer.ChaincodeSpec_CAR,
 				ChaincodeId: &peer.ChaincodeID{
-					Name:    "sample",
-					Version: "1.0",
+					Name:    h.chaincodeDefinition.Name,
+					Version: h.chaincodeDefinition.Version,
 				},
 				Input: &peer.ChaincodeInput{Args: inputArgs},
 			},
@@ -849,6 +836,9 @@ func ensureNetworkReady(t *testing.T, root string) {
 
 func projectRoot(t *testing.T) string {
 	t.Helper()
+	if root := os.Getenv("COMPAT_E2E_ROOT"); root != "" {
+		return root
+	}
 	_, file, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("cannot locate test file")
@@ -978,4 +968,64 @@ func (h *e2eHarness) peerMSPTLSCA(org int) string {
 func (h *e2eHarness) ordererTLSCA(org int) string {
 	ordererOrg := fmt.Sprintf("orderer-org-%d", org)
 	return h.artifact("ordererOrganizations", ordererOrg, "msp", "tlscacerts", "tlsca."+ordererOrg+"-cert.pem")
+}
+
+func (h *e2eHarness) deploymentCommand(ctx context.Context, binary string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd.Dir = h.root
+	cmd.Env = append(os.Environ(), "FABRIC_LOGGING_SPEC=error")
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+func (h *e2eHarness) mustDeploymentCommand(t *testing.T, ctx context.Context, binary string, args ...string) string {
+	t.Helper()
+	out, err := h.deploymentCommand(ctx, binary, args...)
+	if err != nil {
+		t.Fatalf("%s %v: %v\n%s", binary, args, err, out)
+	}
+	return out
+}
+func (h *e2eHarness) prepareDeployment(t *testing.T, ctx context.Context, def lifecycle.ChaincodeDefinition, dir string) string {
+	t.Helper()
+	file := filepath.Join(dir, "unsigned.json")
+	h.mustDeploymentCommand(t, ctx, filepath.Join(h.compatDir, "bin/orchestrator"), "lifecycle", "install", "-c", "fxconfig/admin-org0.yaml", "-n", def.Name, "-v", def.Version, "--sequence", fmt.Sprint(def.Sequence), "--output", file)
+	return file
+}
+func (h *e2eHarness) endorseDeployment(t *testing.T, ctx context.Context, unsigned, dir string) string {
+	t.Helper()
+	binary := filepath.Join(h.root, "bin/fxconfig")
+	signed := []string{}
+	for org := range 2 {
+		file := filepath.Join(dir, fmt.Sprintf("org%d.json", org))
+		h.mustDeploymentCommand(t, ctx, binary, "tx", "endorse", unsigned, "--config", fmt.Sprintf("fxconfig/admin-org%d.yaml", org), "--output", file)
+		signed = append(signed, file)
+	}
+	merged := filepath.Join(dir, "merged.json")
+	h.mustDeploymentCommand(t, ctx, binary, "tx", "merge", signed[0], signed[1], "--output", merged)
+	return merged
+}
+func (h *e2eHarness) submitDeployment(t *testing.T, ctx context.Context, file string) string {
+	t.Helper()
+	out := h.mustDeploymentCommand(t, ctx, filepath.Join(h.root, "bin/fxconfig"), "tx", "submit", file, "--config", "fxconfig/admin-org0.yaml", "--wait")
+	if !strings.Contains(out, "Transaction status: COMMITTED") {
+		t.Fatalf("deployment did not commit: %s", out)
+	}
+	encoded, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var artifact struct {
+		TxID string `json:"txID"`
+	}
+	if err := json.Unmarshal(encoded, &artifact); err != nil {
+		t.Fatal(err)
+	}
+	committed := h.waitForLedgerStatus(t, ctx, artifact.TxID)
+	h.waitForHeight(t, committed.Ref.BlockNum+1)
+	return out
+}
+func (h *e2eHarness) deployDefinition(t *testing.T, ctx context.Context, def lifecycle.ChaincodeDefinition) string {
+	t.Helper()
+	dir := t.TempDir()
+	return h.submitDeployment(t, ctx, h.endorseDeployment(t, ctx, h.prepareDeployment(t, ctx, def, dir), dir))
 }

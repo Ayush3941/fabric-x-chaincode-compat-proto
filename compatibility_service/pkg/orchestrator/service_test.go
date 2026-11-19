@@ -123,24 +123,6 @@ func validConfigWithTimeouts(requestTimeout, finalityTimeout time.Duration) Conf
 			MSPs:  []ProposalMSPConfig{{MSPID: "org-0", MSPDir: "msp"}},
 			Rules: []ProposalAuthorizationRule{{Chaincode: "*", Namespace: "*", Policy: "OR('org-0.member')"}},
 		},
-		LifecycleAuth: lifecycle.AuthConfig{
-			Policies: map[string]string{
-				"install": "OR('org-0.admin')", "queryinstalled": "OR('org-0.admin')", "approveformyorg": "OR('org-0.admin')",
-				"commit": "OR('org-0.member')", "checkcommitreadiness": "OR('org-0.member')", "querycommitted": "OR('org-0.member')",
-			},
-			Orchestrators: []lifecycle.OrchestratorIdentity{{MSPID: "org-0", CertPath: "orchestrator-cert.pem"}},
-		},
-	}
-}
-
-func TestValidateRequiresLifecycleAuthorization(t *testing.T) {
-	cfg := validConfigWithTimeouts(45*time.Second, 20*time.Second)
-	if err := cfg.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	cfg.LifecycleAuth = lifecycle.AuthConfig{}
-	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "lifecycle-auth") {
-		t.Fatalf("unconfigured lifecycle authorization did not fail closed: %v", err)
 	}
 }
 
@@ -196,7 +178,7 @@ func TestGatewayEvaluateSDKAndCustomQueryShareExecution(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	if _, err := store.UpsertCommittedFromLedger(t.Context(), lifecycle.ChaincodeDefinition{Name: "sample", Version: "2.0", Sequence: 2}, true); err != nil {
+	if _, err := store.UpsertCommittedFromLedger(t.Context(), lifecycle.ChaincodeDefinition{Name: "sample", Version: "2.0", Sequence: 2}); err != nil {
 		t.Fatal(err)
 	}
 	policyBytes, err := proto.Marshal(&applicationpb.NamespacePolicy{Rule: &applicationpb.NamespacePolicy_MspRule{MspRule: []byte("not evaluated for a query")}})
@@ -483,7 +465,7 @@ func newGatewayTestService(t *testing.T, mspID string, signer proposalTestActor,
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	if _, err := store.UpsertCommittedFromLedger(t.Context(), lifecycle.ChaincodeDefinition{Name: "sample", Version: "2.0", Sequence: 2}, true); err != nil {
+	if _, err := store.UpsertCommittedFromLedger(t.Context(), lifecycle.ChaincodeDefinition{Name: "sample", Version: "2.0", Sequence: 2}); err != nil {
 		t.Fatal(err)
 	}
 	policyBytes, err := proto.Marshal(policy.Policy)
@@ -623,7 +605,7 @@ func TestGatewaySubmitSDKUsesSharedOrdering(t *testing.T) {
 	}
 	// A delivery retry stays successful after a lifecycle update; it neither
 	// revalidates a transaction already delivered nor submits it a second time.
-	if _, err := target.lifecycle.UpsertCommittedFromLedger(t.Context(), lifecycle.ChaincodeDefinition{Name: "sample", Version: "3.0", Sequence: 3}, true); err != nil {
+	if _, err := target.lifecycle.UpsertCommittedFromLedger(t.Context(), lifecycle.ChaincodeDefinition{Name: "sample", Version: "3.0", Sequence: 3}); err != nil {
 		t.Fatal(err)
 	}
 	retry, err := client0b.NewTransaction(serialized)
@@ -710,7 +692,7 @@ func TestGatewaySubmitRejectsAlteredTransactions(t *testing.T) {
 					t.Fatal(err)
 				}
 				parts.action.ChaincodeId.Version = "3.0"
-				if _, err := service.lifecycle.UpsertCommittedFromLedger(t.Context(), lifecycle.ChaincodeDefinition{Name: "sample", Version: "3.0", Sequence: 3}, true); err != nil {
+				if _, err := service.lifecycle.UpsertCommittedFromLedger(t.Context(), lifecycle.ChaincodeDefinition{Name: "sample", Version: "3.0", Sequence: 3}); err != nil {
 					t.Fatal(err)
 				}
 			case "init-intent", "chaincode-name":
@@ -767,7 +749,7 @@ func TestGatewaySubmitRejectsAlteredTransactions(t *testing.T) {
 			case "missing-proposal-binding":
 				parts.native.Metadata = parts.native.Metadata[:1]
 			case "stale-definition":
-				if _, err := service.lifecycle.UpsertCommittedFromLedger(t.Context(), lifecycle.ChaincodeDefinition{Name: "sample", Version: "3.0", Sequence: 3}, true); err != nil {
+				if _, err := service.lifecycle.UpsertCommittedFromLedger(t.Context(), lifecycle.ChaincodeDefinition{Name: "sample", Version: "3.0", Sequence: 3}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -802,7 +784,7 @@ func TestGatewaySubmitRejectsAlteredTransactions(t *testing.T) {
 	}
 }
 
-func TestGatewaySubmitOrderingErrorsAndInitState(t *testing.T) {
+func TestGatewaySubmitOrderingErrorsAndSignedInitDispatch(t *testing.T) {
 	org := newProposalTestMSP(t, "org-0")
 	now := time.Now()
 	client := org.issue(t, "client", now.Add(-time.Hour), now.Add(time.Hour))
@@ -812,17 +794,6 @@ func TestGatewaySubmitOrderingErrorsAndInitState(t *testing.T) {
 			service, _, _ := newGatewayTestService(t, "org-0", node, []ProposalMSPConfig{org.config}, endorsementTestPolicy(t, "OR('org-0.peer')"), &gatewayExecutionProbe{})
 			submitter, notifier := &gatewaySubmissionProbe{}, &gatewayNotificationProbe{}
 			service.submitter, service.notify = submitter, notifier
-			if scenario == "init" {
-				store, err := lifecycle.NewMemoryStore("channelqc4")
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = store.Close() })
-				service.lifecycle = store
-				if _, err := store.UpsertCommittedFromLedger(t.Context(), lifecycle.ChaincodeDefinition{Name: "sample", Version: "2.0", Sequence: 2, InitRequired: true}, false); err != nil {
-					t.Fatal(err)
-				}
-			}
 			signed := gatewayTestProposal(t, client, "sample:1", scenario == "init")
 			proposal, _ := protoutil.UnmarshalProposal(signed.ProposalBytes)
 			result := gatewayTestEndorsement(t, node, signed, 7, "payload")
@@ -860,15 +831,10 @@ func TestGatewaySubmitOrderingErrorsAndInitState(t *testing.T) {
 			if _, err := service.Submit(t.Context(), request); status.Code(err) != want || submitter.calls.Load() != wantCalls || notifier.calls.Load() != 0 {
 				t.Fatalf("retry resent or waited for finality: %v", err)
 			}
-			if scenario == "init" {
-				definition, _, err := service.lifecycle.GetCommitted(t.Context(), "sample")
-				if err != nil || definition.Initialized || record.afterCommit == nil {
-					t.Fatalf("Submit marked Init complete before finality or lost its reconciliation callback: %v", err)
-				}
-			} else if scenario == "ack-lost" {
+			if scenario == "ack-lost" {
 				// A later confirmed ledger outcome proves delivery. Submit retries
-				// acknowledge that delivery even if lifecycle bookkeeping failed.
-				service.idempotency.confirmFinality(record, InvocationResponse{TxID: result.TxID, Submitted: true, CommitStatus: "COMMITTED"}, errors.New("post-commit bookkeeping failed"))
+				// acknowledge that delivery after an earlier acknowledgement was lost.
+				service.idempotency.confirmFinality(record, InvocationResponse{TxID: result.TxID, Submitted: true, CommitStatus: "COMMITTED"}, nil)
 				if _, found, err := service.idempotency.existing(result.TxID, record.Digest); err != nil || found {
 					t.Fatalf("completed delivery remained in the pending store: %v", err)
 				}
@@ -1043,7 +1009,7 @@ func TestGatewayCommitStatusFailureDoesNotChangeSubmittedState(t *testing.T) {
 				}},
 			}
 			record, _, _ := service.idempotency.begin("tx", "digest")
-			service.idempotency.markSubmitted(record, InvocationResponse{TxID: "tx", Submitted: true}, sdk.Endorsement{}, nil)
+			service.idempotency.markSubmitted(record, InvocationResponse{TxID: "tx", Submitted: true}, sdk.Endorsement{})
 			request := gatewayTestStatusRequest(t, actor, "tx")
 			if tc.name == "invalid signature" {
 				request.Signature = []byte("forged")
@@ -1084,12 +1050,11 @@ func TestGatewayCommitStatusRefreshesOnlyRequestedRecord(t *testing.T) {
 	org := newProposalTestMSP(t, "org-0")
 	now := time.Now()
 	actor := org.issue(t, "client", now.Add(-time.Hour), now.Add(time.Hour))
-	var finalized atomic.Int32
 	service := &Service{cfg: Config{ChannelID: "channelqc4"}, proposalAuth: proposalTestVerifier(t, []ProposalMSPConfig{org.config}, "OR('org-0.client')"), logger: sdk.NoOpLogger{}, idempotency: newIdempotencyStore()}
 	requested, _, _ := service.idempotency.begin("tx", "digest")
 	unrelated, _, _ := service.idempotency.begin("other", "digest")
-	service.idempotency.markSubmitted(requested, InvocationResponse{TxID: "tx", Submitted: true}, sdk.Endorsement{}, func(context.Context) error { finalized.Add(1); return nil })
-	service.idempotency.markSubmitted(unrelated, InvocationResponse{TxID: "other", Submitted: true}, sdk.Endorsement{}, nil)
+	service.idempotency.markSubmitted(requested, InvocationResponse{TxID: "tx", Submitted: true}, sdk.Endorsement{})
+	service.idempotency.markSubmitted(unrelated, InvocationResponse{TxID: "other", Submitted: true}, sdk.Endorsement{})
 	service.queryService = &finalityTestQuery{get: func(context.Context, *committerpb.TxStatusQuery) (*committerpb.TxStatusResponse, error) {
 		return &committerpb.TxStatusResponse{Statuses: []*committerpb.TxStatus{finalityTestStatus("tx", committerpb.Status_COMMITTED)}}, nil
 	}}
@@ -1100,9 +1065,6 @@ func TestGatewayCommitStatusRefreshesOnlyRequestedRecord(t *testing.T) {
 	}
 	assertFinalityState(t, service, requested, idempotencyCompleted)
 	assertFinalityState(t, service, unrelated, idempotencySubmitted)
-	if finalized.Load() != 1 {
-		t.Fatal("deferred Init bookkeeping was lost or repeated")
-	}
 }
 
 func TestGatewayValidationCodes(t *testing.T) {
@@ -1555,7 +1517,6 @@ func TestGatewayEndorseAdmissionAndInit(t *testing.T) {
 		{name: "creator authorization", actor: node, want: codes.PermissionDenied},
 		{name: "empty requested organization", mutate: func(r *gateway.EndorseRequest) { r.EndorsingOrganizations = []string{""} }, want: codes.InvalidArgument},
 		{name: "whitespace organization", mutate: func(r *gateway.EndorseRequest) { r.EndorsingOrganizations = []string{" org-0"} }, want: codes.InvalidArgument},
-		{name: "init not required", isInit: true, want: codes.FailedPrecondition},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			actor := tc.actor
@@ -1591,33 +1552,25 @@ func TestGatewayEndorseAdmissionAndInit(t *testing.T) {
 	if len(probe.proposals) != 0 {
 		t.Fatal("rejected proposals reached chaincode execution")
 	}
-	initDefinition := lifecycle.ChaincodeDefinition{Name: "sample", Version: "3.0", Sequence: 3, InitRequired: true}
-	if _, err := service.lifecycle.UpsertCommittedFromLedger(t.Context(), initDefinition, false); err != nil {
+	initDefinition := lifecycle.ChaincodeDefinition{Name: "sample", Version: "3.0", Sequence: 3}
+	if _, err := service.lifecycle.UpsertCommittedFromLedger(t.Context(), initDefinition); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.Endorse(t.Context(), request(client, "sample:1", false)); status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("normal endorsement bypassed the init gate: %v", err)
-	}
-	for range 2 {
-		if _, err := service.Endorse(t.Context(), request(client, "sample:1", true)); err != nil {
-			t.Fatalf("valid Init could not be endorsed: %v", err)
+	for _, isInit := range []bool{false, true, true} {
+		if _, err := service.Endorse(t.Context(), request(client, "sample:1", isInit)); err != nil {
+			t.Fatalf("application dispatch rejected: %v", err)
 		}
 	}
 	committed, _, err := service.lifecycle.GetCommitted(t.Context(), "sample")
-	if err != nil || committed.Initialized || len(service.idempotency.records) != 0 {
-		t.Fatalf("Init endorsement changed committed lifecycle state: %+v %v", committed, err)
+	if err != nil || committed.Definition != initDefinition || len(service.idempotency.records) != 0 {
+		t.Fatalf("endorsement mutated deployment: %+v %v", committed, err)
 	}
-	for _, signed := range probe.proposals {
+	for i, signed := range probe.proposals {
 		proposal, _ := protoutil.UnmarshalProposal(signed.ProposalBytes)
-		if isInit, err := helper.ProposalIsInit(proposal); err != nil || !isInit {
-			t.Fatalf("signed Init intent did not reach execution: %v", err)
+		got, err := helper.ProposalIsInit(proposal)
+		if err != nil || got != (i > 0) {
+			t.Fatalf("signed dispatch intent changed: %v", err)
 		}
-	}
-	if _, err := service.lifecycle.UpsertCommittedFromLedger(t.Context(), initDefinition, true); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := service.Endorse(t.Context(), request(client, "sample:1", true)); status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("initialized definition accepted another Init endorsement: %v", err)
 	}
 	forwarded := metadata.NewIncomingContext(t.Context(), metadata.Pairs(GRPCOperationMetadata, GRPCOperationEndorse, GRPCNamespaceMetadata, "2"))
 	if _, err := service.ProcessProposal(forwarded, request(client, "sample:1", false).ProposedTransaction); status.Code(err) != codes.InvalidArgument {
@@ -1872,7 +1825,7 @@ func TestGatewayEvaluateRejectsBeforeExecution(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	def := lifecycle.ChaincodeDefinition{Name: "sample", Version: "1.0", Sequence: 1}
-	if _, err := store.UpsertCommittedFromLedger(t.Context(), def, true); err != nil {
+	if _, err := store.UpsertCommittedFromLedger(t.Context(), def); err != nil {
 		t.Fatal(err)
 	}
 	service := &Service{
@@ -1949,11 +1902,5 @@ func TestGatewayEvaluateRejectsBeforeExecution(t *testing.T) {
 	if _, err := service.Evaluate(t.Context(), makeRequest("unknown:1", false)); status.Code(err) != codes.NotFound {
 		t.Fatalf("unknown chaincode reached legacy fallback: %v", err)
 	}
-	def.Version, def.Sequence, def.InitRequired = "2.0", 2, true
-	if _, err := store.UpsertCommittedFromLedger(t.Context(), def, false); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := service.Evaluate(t.Context(), makeRequest("sample:1", false)); status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("uninitialized definition was evaluated: %v", err)
-	}
+
 }

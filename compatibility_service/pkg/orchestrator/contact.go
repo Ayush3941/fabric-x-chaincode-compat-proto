@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 
-	"compatibility_service/pkg/lifecycle"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	"github.com/hyperledger/fabric-x-common/protoutil"
 	sdk "github.com/hyperledger/fabric-x-sdk"
@@ -17,8 +16,7 @@ import (
 )
 
 // OrchestratorContact is the runtime client for one remote organization
-// orchestrator. Today it is used for remote execute-only endorsement; lifecycle
-// readiness checks can attach to the same object.
+// orchestrator, used for remote execution and endorsement.
 type OrchestratorContact struct {
 	mspID   string
 	address string
@@ -147,47 +145,6 @@ func (c *OrchestratorContact) EndorseOnly(ctx context.Context, req InvocationReq
 	}, nil
 }
 
-// CheckCommitReadiness queries the remote orchestrator's lifecycle service.
-func (c *OrchestratorContact) CheckCommitReadiness(ctx context.Context, req *lifecycle.SignedRequest) (*lifecycle.CheckCommitReadinessResponse, error) {
-	if c == nil || c.peer == nil {
-		return nil, errors.New("remote orchestrator contact is not configured")
-	}
-	c.logger.Infof("requesting remote lifecycle readiness msp=%s endpoint=%s", c.MSPID(), c.Address())
-	res, err := lifecycle.NewClient(c.peer.Connection(), req.ChannelID).CheckCommitReadiness(ctx, req)
-	if err != nil {
-		return nil, fmt.Errorf("remote orchestrator %s readiness: %w", c.MSPID(), err)
-	}
-	return res, nil
-}
-
-// Commit asks the remote orchestrator to record the committed lifecycle
-// definition in its local store.
-func (c *OrchestratorContact) Commit(ctx context.Context, req *lifecycle.SignedRequest) (*lifecycle.CommitResponse, error) {
-	if c == nil || c.peer == nil {
-		return nil, errors.New("remote orchestrator contact is not configured")
-	}
-	c.logger.Infof("requesting remote lifecycle commit msp=%s endpoint=%s", c.MSPID(), c.Address())
-	res, err := lifecycle.NewClient(c.peer.Connection(), req.ChannelID).Commit(ctx, req)
-	if err != nil {
-		return nil, fmt.Errorf("remote orchestrator %s commit: %w", c.MSPID(), err)
-	}
-	return res, nil
-}
-
-// MarkInitialized asks the remote orchestrator to mark the committed lifecycle
-// definition initialized in its local store.
-func (c *OrchestratorContact) MarkInitialized(ctx context.Context, req *lifecycle.SignedRequest) (*lifecycle.MarkInitializedResponse, error) {
-	if c == nil || c.peer == nil {
-		return nil, errors.New("remote orchestrator contact is not configured")
-	}
-	c.logger.Infof("requesting remote lifecycle mark initialized msp=%s endpoint=%s", c.MSPID(), c.Address())
-	res, err := lifecycle.NewClient(c.peer.Connection(), req.ChannelID).MarkInitialized(ctx, req)
-	if err != nil {
-		return nil, fmt.Errorf("remote orchestrator %s mark initialized: %w", c.MSPID(), err)
-	}
-	return res, nil
-}
-
 func (c *OrchestratorContact) Close() error {
 	if c == nil || c.peer == nil {
 		return nil
@@ -211,22 +168,4 @@ func closeOrchestratorContactCandidates(contacts map[string][]*OrchestratorConta
 		}
 	}
 	return errors.Join(errs...)
-}
-
-func lifecycleRemotes(contacts map[string]*OrchestratorContact) []lifecycle.RemotePeer {
-	remotes := make([]lifecycle.RemotePeer, 0, len(contacts))
-	for _, contact := range contacts {
-		remotes = append(remotes, contact)
-	}
-	return remotes
-}
-
-func lifecycleRemoteCandidates(contacts map[string][]*OrchestratorContact) []lifecycle.RemotePeer {
-	remotes := make([]lifecycle.RemotePeer, 0, len(contacts))
-	for _, candidates := range contacts {
-		if len(candidates) > 0 {
-			remotes = append(remotes, candidates[0])
-		}
-	}
-	return remotes
 }

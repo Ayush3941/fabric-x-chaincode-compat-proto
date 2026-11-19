@@ -131,7 +131,7 @@ func newInvocationCommand(endorse bool) *cobra.Command {
 	cmd.Flags().StringSlice("target-orgs", nil, "Target organization MSP IDs")
 	if endorse {
 		cmd.Flags().StringP("output", "o", "", "Output file for the SDK prepared transaction")
-		cmd.Flags().Bool("is-init", false, "Call Init for an uninitialized, init-required definition")
+		cmd.Flags().Bool("is-init", false, "Dispatch to shim Init; initialization rules are owned by the application")
 		cmd.MarkFlagRequired("output") //nolint:errcheck
 	}
 	return cmd

@@ -4,24 +4,21 @@ package orchestrator
 
 import (
 	"context"
-	"errors"
-	"strings"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
 
-	"compatibility_service/pkg/config"
 	"compatibility_service/pkg/lifecycle"
-
-	"github.com/hyperledger/fabric-x-common/api/applicationpb"
 	"github.com/hyperledger/fabric-x-common/api/committerpb"
 	sdk "github.com/hyperledger/fabric-x-sdk"
 	efab "github.com/hyperledger/fabric-x-sdk/endorsement/fabric"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
-
-// Runtime selection and endpoint resolution checks.
 
 func TestInvocationSelectsActiveDefinitionByName(t *testing.T) {
 	store, err := lifecycle.NewMemoryStore("channelqc4")
@@ -30,7 +27,7 @@ func TestInvocationSelectsActiveDefinitionByName(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	def := lifecycle.ChaincodeDefinition{Name: "sample", Version: "2.0", Sequence: 2}
-	if _, err := store.UpsertCommittedFromLedger(t.Context(), def, true); err != nil {
+	if _, err := store.UpsertCommittedFromLedger(t.Context(), def); err != nil {
 		t.Fatal(err)
 	}
 	service := &Service{lifecycle: store}
@@ -63,329 +60,182 @@ func TestInvocationSelectsActiveDefinitionByName(t *testing.T) {
 	}
 }
 
-func TestLifecycleEndpointCacheFollowsActiveSequence(t *testing.T) {
+type deploymentLedgerProbe struct {
+	committerpb.QueryServiceClient
+	mu           sync.Mutex
+	rows         map[string]*committerpb.Row
+	snapshots    map[string]map[string]*committerpb.Row
+	begins, ends int
+	high         uint64
+}
+
+func (q *deploymentLedgerProbe) BeginView(_ context.Context, p *committerpb.ViewParameters, _ ...grpc.CallOption) (*committerpb.View, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if p.IsoLevel != committerpb.IsoLevel_REPEATABLE_READ {
+		return nil, fmt.Errorf("not a consistent view")
+	}
+	q.begins++
+	id := fmt.Sprint(q.begins)
+	snapshot := map[string]*committerpb.Row{}
+	for key, row := range q.rows {
+		snapshot[key] = proto.Clone(row).(*committerpb.Row)
+	}
+	q.snapshots[id] = snapshot
+	return &committerpb.View{Id: id}, nil
+}
+func (q *deploymentLedgerProbe) EndView(_ context.Context, view *committerpb.View, _ ...grpc.CallOption) (*emptypb.Empty, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.ends++
+	delete(q.snapshots, view.Id)
+	return &emptypb.Empty{}, nil
+}
+func (q *deploymentLedgerProbe) GetRows(_ context.Context, query *committerpb.Query, _ ...grpc.CallOption) (*committerpb.Rows, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	snapshot, ok := q.snapshots[query.GetView().GetId()]
+	if !ok {
+		return nil, fmt.Errorf("missing view")
+	}
+	out := &committerpb.Rows{}
+	for _, ns := range query.Namespaces {
+		group := &committerpb.RowsNamespace{NsId: ns.NsId}
+		for _, key := range ns.Keys {
+			if row := snapshot[string(key)]; row != nil {
+				group.Rows = append(group.Rows, proto.Clone(row).(*committerpb.Row))
+			}
+		}
+		out.Namespaces = append(out.Namespaces, group)
+	}
+	return out, nil
+}
+func (q *deploymentLedgerProbe) publish(t *testing.T, def lifecycle.ChaincodeDefinition) {
+	t.Helper()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.high++
+	put := func(key string, value []byte) {
+		q.rows[key] = &committerpb.Row{Key: []byte(key), Value: value, Version: q.high}
+	}
+	value, err := lifecycle.MarshalLedgerDefinition("channelqc4", def)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(lifecycle.LedgerKey("channelqc4", def.Name), value)
+	value, _ = lifecycle.MarshalLifecycleIndexEntry(lifecycle.NewLifecycleIndexEntry("channelqc4", q.high, def))
+	put(lifecycle.LifecycleIndexEntryKey("channelqc4", q.high), value)
+	put(lifecycle.LifecycleHighWatermarkKey("channelqc4"), lifecycle.MarshalLifecycleHighWatermark(q.high))
+}
+func newDeploymentRegistryService(t *testing.T) (*Service, *deploymentLedgerProbe) {
+	t.Helper()
 	store, err := lifecycle.NewMemoryStore("channelqc4")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
+	query := &deploymentLedgerProbe{rows: map[string]*committerpb.Row{}, snapshots: map[string]map[string]*committerpb.Row{}}
+	return &Service{cfg: Config{ChannelID: "channelqc4"}, lifecycle: store, queryService: query, logger: sdk.NoOpLogger{}}, query
+}
+func TestDeploymentRegistryLoadsAtStartupAndLazilyRefreshes(t *testing.T) {
+	service, q := newDeploymentRegistryService(t)
+	// An undeployed runtime is not active, even if discovery could find its address.
+	if _, err := service.selectLifecycleDefinition(t.Context(), InvocationRequest{ChaincodeName: "sample"}); status.Code(err) != codes.NotFound {
+		t.Fatalf("uncommitted deployment activated: %v", err)
+	}
 	first := lifecycle.ChaincodeDefinition{Name: "sample", Version: "1.0", Sequence: 1}
-	second := lifecycle.ChaincodeDefinition{Name: "sample", Version: "2.0", Sequence: 2}
-	for _, pkg := range []lifecycle.InstalledPackage{
-		{PackageID: "pkg1", Address: "127.0.0.1:9999"},
-		{PackageID: "pkg2", Address: "127.0.0.1:10000"},
-	} {
-		pkg.MetadataJSON, pkg.ConnectionJSON, pkg.PackageTGZ = []byte("{}"), []byte("{}"), []byte("package")
-		if err := store.Install(t.Context(), pkg); err != nil {
-			t.Fatal(err)
-		}
+	q.publish(t, first)
+	req, err := service.selectLifecycleDefinition(t.Context(), InvocationRequest{ChaincodeName: "sample"})
+	if err != nil || req.definition.Definition != first {
+		t.Fatalf("lazy refresh: %+v %v", req, err)
 	}
-	if _, err := store.ApproveForMyOrg(t.Context(), first, "pkg1", "org-0"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.CommitDefinition(t.Context(), first, "org-0"); err != nil {
-		t.Fatal(err)
-	}
-	executor := newLifecycleExecutor(store, "org-0", nil, nil, sdk.NoOpLogger{})
-	if _, ok, err := executor.resolveChaincodeConnection(t.Context(), first); err != nil || !ok {
-		t.Fatalf("initial resolution failed: %v", err)
-	}
-	if _, err := store.ApproveForMyOrg(t.Context(), second, "pkg2", "org-0"); err != nil {
-		t.Fatal(err)
-	}
-	conn, _, err := executor.resolveChaincodeConnection(t.Context(), first)
-	if err != nil || conn.PackageID != "pkg1" {
-		t.Fatalf("pending upgrade replaced active endpoint: %+v %v", conn, err)
-	}
-	if _, err := store.CommitDefinition(t.Context(), second, "org-0"); err != nil {
-		t.Fatal(err)
-	}
-	conn, _, err = executor.resolveChaincodeConnection(t.Context(), second)
-	if err != nil || conn.PackageID != "pkg2" || conn.Address != "127.0.0.1:10000" {
-		t.Fatalf("upgraded revision reused stale endpoint: %+v %v", conn, err)
-	}
-}
-
-// Ledger commitment and pending recovery checks.
-
-type lifecycleDefinitionQuery struct {
-	committerpb.QueryServiceClient
-	value []byte
-}
-
-// This ledger applies the actual prepared Fabric-X lifecycle writes but can
-// withhold final status. It exercises recovery without retaining signed inputs.
-type lifecycleRecoveryLedger struct {
-	committerpb.QueryServiceClient
-	mu       sync.Mutex
-	rows     map[string]*committerpb.Row
-	statuses map[string]*committerpb.TxStatus
-	visible  bool
-	sends    int
-	sendErr  error
-}
-
-func (l *lifecycleRecoveryLedger) GetRows(_ context.Context, query *committerpb.Query, _ ...grpc.CallOption) (*committerpb.Rows, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	result := &committerpb.Rows{}
-	for _, ns := range query.Namespaces {
-		rows := &committerpb.RowsNamespace{NsId: ns.NsId}
-		for _, key := range ns.Keys {
-			if row := l.rows[string(key)]; row != nil {
-				rows.Rows = append(rows.Rows, proto.Clone(row).(*committerpb.Row))
-			}
-		}
-		result.Namespaces = append(result.Namespaces, rows)
-	}
-	return result, nil
-}
-
-func (l *lifecycleRecoveryLedger) GetTransactionStatus(_ context.Context, query *committerpb.TxStatusQuery, _ ...grpc.CallOption) (*committerpb.TxStatusResponse, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	result := &committerpb.TxStatusResponse{}
-	if l.visible {
-		for _, id := range query.TxIds {
-			if outcome := l.statuses[id]; outcome != nil {
-				result.Statuses = append(result.Statuses, proto.Clone(outcome).(*committerpb.TxStatus))
-			}
-		}
-	}
-	return result, nil
-}
-
-func (l *lifecycleRecoveryLedger) Submit(_ context.Context, end sdk.Endorsement) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.sends++
-	txID, err := txIDFromEndorsement(end)
-	if err != nil {
-		return err
-	}
-	native := &applicationpb.Tx{}
-	if err := proto.Unmarshal(end.Responses[0].Payload, native); err != nil {
-		return err
-	}
-	put := func(key, value []byte) {
-		l.rows[string(key)] = &committerpb.Row{Key: append([]byte(nil), key...), Value: append([]byte(nil), value...), Version: uint64(l.sends)}
-	}
-	for _, ns := range native.Namespaces {
-		for _, write := range ns.ReadWrites {
-			put(write.Key, write.Value)
-		}
-		for _, write := range ns.BlindWrites {
-			put(write.Key, write.Value)
-		}
-	}
-	l.statuses[txID] = finalityTestStatus(txID, committerpb.Status_COMMITTED)
-	return l.sendErr
-}
-
-func (*lifecycleRecoveryLedger) Close() error { return nil }
-
-func newLifecycleRecoveryService(t *testing.T, def lifecycle.ChaincodeDefinition, existing bool) (*Service, *lifecycleRecoveryLedger) {
-	t.Helper()
-	org := newProposalTestMSP(t, "org-0")
-	actor := org.issue(t, "peer", time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
-	store, err := lifecycle.NewMemoryStore("channelqc4")
+	resolver, err := newStaticChaincodeResolver([]StaticChaincodeConnectionConfig{{MSPID: "org-0", Name: "sample", Version: "1.0", Sequence: 1, Address: "127.0.0.1:9999"}, {MSPID: "org-0", Name: "sample", Version: "2.0", Sequence: 2, Address: "127.0.0.1:10000"}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ledger := &lifecycleRecoveryLedger{rows: map[string]*committerpb.Row{}, statuses: map[string]*committerpb.TxStatus{}}
-	service := &Service{
-		cfg:    Config{ChannelID: "channelqc4", Identity: &config.IdentityConfig{MspID: "org-0"}, FinalityTimeout: time.Second},
-		signer: actor.signer, lifecycle: store, queryService: ledger, submitter: ledger,
-		notify: &finalityTestNotifier{mode: "timeout"}, idempotency: newIdempotencyStore(), logger: sdk.NoOpLogger{},
+	executor := newLifecycleExecutor(service.lifecycle, "org-0", resolver, nil, nil)
+	c, ok, err := executor.resolveChaincodeConnection(t.Context(), first)
+	if err != nil || !ok || c.Address != "127.0.0.1:9999" {
+		t.Fatalf("initial resolver binding: %+v %v", c, err)
 	}
-	if existing {
-		value, err := lifecycle.MarshalLedgerDefinition("channelqc4", def, !def.InitRequired)
-		if err != nil {
-			t.Fatal(err)
-		}
-		key := lifecycle.LedgerKey("channelqc4", def.Name)
-		ledger.rows[key] = &committerpb.Row{Key: []byte(key), Value: value, Version: 1}
-		if _, err := store.UpsertCommittedFromLedger(t.Context(), def, !def.InitRequired); err != nil {
-			t.Fatal(err)
-		}
+	second := first
+	second.Sequence = 2
+	second.Version = "2.0"
+	q.publish(t, second)
+	req, err = service.selectLifecycleDefinition(t.Context(), InvocationRequest{ChaincodeName: "sample", ChaincodeVersion: "old descriptive version"})
+	if err != nil || req.definition.Definition != second {
+		t.Fatalf("upgrade not loaded: %+v %v", req, err)
 	}
-	t.Cleanup(func() { _ = service.Close() })
-	return service, ledger
-}
-
-func TestLifecycleRecoveryRetainsOnlyPendingWorkAfterMissedFinality(t *testing.T) {
-	for _, event := range []string{lifecycle.LifecycleEventCommit, lifecycle.LifecycleEventInitialized} {
-		for _, lostAck := range []bool{false, true} {
-			t.Run(event+map[bool]string{false: "/notification-timeout", true: "/acknowledgment-lost"}[lostAck], func(t *testing.T) {
-				def := lifecycle.ChaincodeDefinition{Name: "sample", Version: "1.0", Sequence: 1, InitRequired: event == lifecycle.LifecycleEventInitialized}
-				service, ledger := newLifecycleRecoveryService(t, def, def.InitRequired)
-				if lostAck {
-					ledger.sendErr = &orderingSubmissionError{err: context.DeadlineExceeded, uncertain: true}
-				}
-				result, err := service.submitLifecycleDefinition(t.Context(), def, event)
-				if err == nil || result.TxID == "" || len(service.lifecyclePending) != 1 {
-					t.Fatalf("unconfirmed lifecycle send was forgotten: %+v %v", result, err)
-				}
-				for range 2 {
-					service.triggerReconciliation()
-					waitForRecoveryPass(t, service)
-				}
-				if ledger.sends != 1 || len(service.lifecyclePending) != 1 {
-					t.Fatal("unknown lifecycle transaction was resubmitted or discarded")
-				}
-				ledger.mu.Lock()
-				ledger.visible = true
-				ledger.mu.Unlock()
-				service.triggerReconciliation()
-				waitForRecoveryPass(t, service)
-				committed, ok, err := service.lifecycle.GetCommitted(t.Context(), def.Name)
-				if err != nil || !ok || committed.Definition != def || !committed.Initialized {
-					t.Fatalf("committed lifecycle state not reconstructed: %+v %v", committed, err)
-				}
-				if ledger.sends != 1 || len(service.lifecyclePending) != 0 || len(service.idempotency.records) != 0 {
-					t.Fatal("completed lifecycle work remained in memory or caused another send")
-				}
-			})
-		}
+	if _, ok, _ := service.lifecycle.GetResolvedConnection(t.Context(), "org-0", first); ok {
+		t.Fatal("old endpoint binding retained")
+	}
+	c, ok, err = executor.resolveChaincodeConnection(t.Context(), second)
+	if err != nil || !ok || c.Address != "127.0.0.1:10000" {
+		t.Fatalf("new resolver binding: %+v %v", c, err)
+	}
+	restarted, _ := newDeploymentRegistryService(t)
+	restarted.queryService = q
+	if err := restarted.syncLifecycleFromLedger(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defs, err := restarted.lifecycle.ListCommitted(t.Context(), "", "")
+	if err != nil || len(defs) != 1 || defs[0].Definition != second {
+		t.Fatalf("startup restored obsolete revision: %+v %v", defs, err)
+	}
+	if q.begins != q.ends || len(q.snapshots) != 0 {
+		t.Fatal("registry refresh leaked query views")
 	}
 }
-
-func TestLifecycleRecoveryKeepsMarkerAfterApplicationRecordEviction(t *testing.T) {
-	def := lifecycle.ChaincodeDefinition{Name: "sample", Version: "1.0", Sequence: 1, InitRequired: true}
-	service, ledger := newLifecycleRecoveryService(t, def, true)
-	record, _, _ := service.idempotency.begin("init-application", "public-digest")
-	service.idempotency.markSubmitted(record, InvocationResponse{TxID: record.Key, Submitted: true}, sdk.Endorsement{}, func(ctx context.Context) error {
-		return service.markInitializedAfterCommit(ctx, def)
-	})
-	// The application Init is definitively committed, but its caller's deadline
-	// expires before a marker can even be prepared. Only the small task survives.
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if err := service.recordFinality(ctx, record, finalityTestStatus(record.Key, committerpb.Status_COMMITTED)); !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected canceled bookkeeping: %v", err)
-	}
-	if len(service.idempotency.records) != 0 || len(service.lifecyclePending) != 1 || ledger.sends != 0 {
-		t.Fatal("finished application record retained or pending marker lost")
-	}
-	service.triggerReconciliation()
-	waitForRecoveryPass(t, service)
-	if ledger.sends != 1 || len(service.lifecyclePending) != 1 {
-		t.Fatal("missing marker was not submitted exactly once")
-	}
-	ledger.mu.Lock()
-	ledger.visible = true
-	ledger.mu.Unlock()
-	service.triggerReconciliation()
-	waitForRecoveryPass(t, service)
-	committed, _, _ := service.lifecycle.GetCommitted(t.Context(), def.Name)
-	if !committed.Initialized || ledger.sends != 1 || len(service.lifecyclePending) != 0 {
-		t.Fatal("marker finality did not finish initialization and release pending work")
-	}
-}
-
-func TestLifecycleRecoveryUsesExistingMarkerAndDoesNotInitializeNewRevision(t *testing.T) {
-	for _, upgraded := range []bool{false, true} {
-		t.Run(map[bool]string{false: "already-initialized", true: "superseded"}[upgraded], func(t *testing.T) {
-			def := lifecycle.ChaincodeDefinition{Name: "sample", Version: "1.0", Sequence: 1, InitRequired: true}
-			service, ledger := newLifecycleRecoveryService(t, def, true)
-			pending, err := service.lifecycleOperation(t.Context(), def, true)
-			if err != nil {
+func TestDeploymentRegistryInvalidRefreshDoesNotAdvanceCursor(t *testing.T) {
+	for _, failure := range []string{"missing index", "wrong version", "wrong channel"} {
+		t.Run(failure, func(t *testing.T) {
+			s, q := newDeploymentRegistryService(t)
+			def := lifecycle.ChaincodeDefinition{Name: "sample", Version: "1.0", Sequence: 1}
+			q.publish(t, def)
+			if err := s.syncLifecycleFromLedger(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			pending.unlock()
-			active := def
-			if upgraded {
-				active.Sequence, active.Version = 2, "2.0"
+			def.Sequence = 2
+			def.Version = "2.0"
+			q.publish(t, def)
+			switch failure {
+			case "missing index":
+				delete(q.rows, lifecycle.LifecycleIndexEntryKey("channelqc4", 2))
+			case "wrong version":
+				bad := def
+				bad.Version = "tampered"
+				value, _ := lifecycle.MarshalLedgerDefinition("channelqc4", bad)
+				q.rows[lifecycle.LedgerKey("channelqc4", def.Name)].Value = value
+			case "wrong channel":
+				value, _ := lifecycle.MarshalLedgerDefinition("other", def)
+				q.rows[lifecycle.LedgerKey("channelqc4", def.Name)].Value = value
 			}
-			value, _ := lifecycle.MarshalLedgerDefinition("channelqc4", active, !upgraded)
-			ledger.rows[lifecycle.LedgerKey("channelqc4", def.Name)].Value = value
-			service.triggerReconciliation()
-			waitForRecoveryPass(t, service)
-			if ledger.sends != 0 || len(service.lifecyclePending) != 0 {
-				t.Fatal("recovery rewrote an existing marker or retained obsolete initialization")
+			if err := s.syncLifecycleFromLedger(t.Context()); err == nil {
+				t.Fatal("invalid registry accepted")
+			}
+			current, _, _ := s.lifecycle.GetCommitted(t.Context(), def.Name)
+			if s.lifecycle.Watermark() != 1 || current.Definition.Sequence != 1 || q.begins != q.ends {
+				t.Fatal("invalid refresh advanced state/leaked snapshot")
 			}
 		})
 	}
 }
-
-func TestLifecycleRecoveryDoesNotKeepDefinitionCanceledBeforeSubmission(t *testing.T) {
-	def := lifecycle.ChaincodeDefinition{Name: "sample", Version: "1.0", Sequence: 1}
-	service, ledger := newLifecycleRecoveryService(t, def, false)
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if _, err := service.CommitLifecycleDefinition(ctx, def); !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled definition reached submission: %v", err)
+func TestDeploymentRegistryBatchesAndSerializesRefresh(t *testing.T) {
+	s, q := newDeploymentRegistryService(t)
+	for i := range 70 {
+		q.publish(t, lifecycle.ChaincodeDefinition{Name: fmt.Sprintf("cc%d", i), Version: "1.0", Sequence: 1})
 	}
-	service.triggerReconciliation()
-	waitForRecoveryPass(t, service)
-	if ledger.sends != 0 || len(service.lifecyclePending) != 0 {
-		t.Fatal("maintenance submitted or retained a definition canceled before delivery")
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			if err := s.syncLifecycleFromLedger(t.Context()); err != nil {
+				t.Error(err)
+			}
+		})
 	}
-}
-
-func TestLifecycleRecoveryConcurrentRetriesSharePendingReceipt(t *testing.T) {
-	def := lifecycle.ChaincodeDefinition{Name: "sample", Version: "1.0", Sequence: 1}
-	service, ledger := newLifecycleRecoveryService(t, def, false)
-	const callers = 8
-	results := make([]lifecycle.LedgerCommitResult, callers)
-	errors := make([]error, callers)
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	var group sync.WaitGroup
-	for i := range callers {
-		group.Add(1)
-		go func() {
-			defer group.Done()
-			results[i], errors[i] = service.submitLifecycleDefinition(ctx, def, lifecycle.LifecycleEventCommit)
-		}()
-	}
-	group.Wait()
-	for i, result := range results {
-		if errors[i] == nil || result.TxID == "" || result.TxID != results[0].TxID {
-			t.Fatalf("retry %d did not share the original pending receipt: %+v %v", i, result, errors[i])
-		}
-	}
-	if ledger.sends != 1 || len(service.lifecyclePending) != 1 {
-		t.Fatal("concurrent retries prepared or sent multiple lifecycle transactions")
-	}
-	conflict := def
-	conflict.Version = "conflicting-label"
-	if _, err := service.submitLifecycleDefinition(ctx, conflict, lifecycle.LifecycleEventCommit); err == nil {
-		t.Fatal("a different definition replaced an uncertain lifecycle transaction")
-	}
-	ledger.mu.Lock()
-	ledger.visible = true
-	ledger.mu.Unlock()
-	service.triggerReconciliation()
-	waitForRecoveryPass(t, service)
-	if ledger.sends != 1 || len(service.lifecyclePending) != 0 {
-		t.Fatal("receipt was resubmitted or retained after confirmation")
-	}
-}
-
-func (q lifecycleDefinitionQuery) GetRows(_ context.Context, query *committerpb.Query, _ ...grpc.CallOption) (*committerpb.Rows, error) {
-	ns := query.Namespaces[0]
-	return &committerpb.Rows{Namespaces: []*committerpb.RowsNamespace{{NsId: ns.NsId, Rows: []*committerpb.Row{{Key: ns.Keys[0], Value: q.value, Version: 7}}}}}, nil
-}
-
-func TestLifecycleSubmissionChecksSequenceAgainstLedger(t *testing.T) {
-	active := lifecycle.ChaincodeDefinition{Name: "sample", Version: "2.0", Sequence: 2, InitRequired: true}
-	value, err := lifecycle.MarshalLedgerDefinition("channelqc4", active, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	service := &Service{cfg: Config{ChannelID: "channelqc4"}, queryService: lifecycleDefinitionQuery{value: value}}
-	t.Cleanup(service.stopReconciliation)
-	for _, sequence := range []int64{1, 2, 4} {
-		requested := active
-		requested.Version, requested.Sequence = "new-version", sequence
-		if _, err := service.CommitLifecycleDefinition(t.Context(), requested); err == nil || !strings.Contains(err.Error(), "next sequence") {
-			t.Fatalf("invalid revision reached submission: sequence=%d error=%v", sequence, err)
-		}
-	}
-	stale := active
-	stale.Version, stale.Sequence = "1.0", 1
-	if _, err := service.MarkLifecycleInitialized(t.Context(), stale); err == nil {
-		t.Fatal("stale initialization marker overwrote the active upgrade")
+	wg.Wait()
+	defs, err := s.lifecycle.ListCommitted(t.Context(), "", "")
+	if err != nil || len(defs) != 70 || s.lifecycle.Watermark() != 70 || q.begins != q.ends {
+		t.Fatalf("registry batches lost definitions: %d %v", len(defs), err)
 	}
 }

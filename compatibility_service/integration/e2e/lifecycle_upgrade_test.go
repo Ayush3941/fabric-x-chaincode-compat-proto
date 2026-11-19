@@ -9,223 +9,237 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"compatibility_service/pkg/lifecycle"
 	"compatibility_service/pkg/orchestrator"
+	gwclient "github.com/hyperledger/fabric-gateway/pkg/client"
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
+	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	"github.com/hyperledger/fabric-x-common/api/applicationpb"
 	"github.com/hyperledger/fabric-x-common/api/committerpb"
 	"github.com/hyperledger/fabric-x-common/protoutil"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
 
-// Runs the normal sample CCaaS, real lifecycle/client binaries and native
-// Fabric-X ordering/validation. No ledger reset or mocked commit is used.
+// Uses the public install/fxconfig binaries, ordinary CCaaS and native
+// ordering/validation. Both custom and unmodified Go Gateway SDK paths commit.
 func TestLifecycleUpgradeUsesNameAndSequenceWithCompatV3(t *testing.T) {
-	h := newHarness(t, harnessOptions{name: "lifecycle-upgrade", sampleChaincode: true, requestWait: "90s", finality: "25s"})
+	name := fmt.Sprintf("sample_upgrade_%d", time.Now().UnixNano())
+	first := lifecycle.ChaincodeDefinition{Name: name, Version: "1.0", Sequence: 1}
+	second, third := first, first
+	second.Version, second.Sequence = "2.0", 2
+	third.Version, third.Sequence = "2.1", 3
+	h := newHarness(t, harnessOptions{name: "deployment-upgrade", sampleChaincode: true, requestWait: "90s", finality: "25s", chaincodeDefinition: &first, runtimeDefinitions: []lifecycle.ChaincodeDefinition{second, third}})
 	if err := runBuild(h.root, h.compatDir, "go", "build", "-o", "bin/client", "./cmd/client"); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
 	defer cancel()
-	name := fmt.Sprintf("sample_upgrade_%d", time.Now().UnixNano())
-	key, deleteKey := uniqueKey(t, "upgrade-value"), uniqueKey(t, "upgrade-delete")
-	dir := filepath.Join(h.root, "runtime", "compatibility_service", "lifecycle-upgrade")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	dir := filepath.Join(h.root, "runtime", "compatibility_service", "deployment-upgrade", name)
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	var commands []map[string]any
-	command := func(binary string, args ...string) (string, error) {
-		cmd := exec.CommandContext(ctx, binary, args...)
-		cmd.Dir = h.compatDir
-		out, err := cmd.CombinedOutput()
-		commands = append(commands, map[string]any{"binary": binary, "args": args, "output": string(out), "success": err == nil})
-		return string(out), err
-	}
-	must := func(binary string, args ...string) string {
-		out, err := command(binary, args...)
+	key, deleted := uniqueKey(t, "upgrade"), uniqueKey(t, "deleted")
+	query := h.queryServiceClient(t)
+	readRegistry := func() (*committerpb.Row, bool) {
+		t.Helper()
+		rows, err := query.GetRows(ctx, &committerpb.Query{Namespaces: []*committerpb.QueryNamespace{{NsId: "0", Keys: [][]byte{[]byte(lifecycle.LedgerKey(channelID, name))}}}})
 		if err != nil {
-			t.Fatalf("%s %s: %v\n%s", binary, strings.Join(args, " "), err, out)
-		}
-		return out
-	}
-	ports := []int{h.ports.org0Orch, h.ports.org1Orch}
-	argsFor := func(operation string, org int, version string, sequence int, extra ...string) []string {
-		args := []string{"lifecycle", operation, "-c", fmt.Sprintf("sampleconfig/admin-org%d.yaml", org), "--host", fmt.Sprintf("127.0.0.1:%d", ports[org]), "-n", name}
-		if version != "" {
-			args = append(args, "-v", version)
-		}
-		if sequence != 0 {
-			args = append(args, "--sequence", strconv.Itoa(sequence))
-		}
-		return append(args, extra...)
-	}
-	install := func(org, revision int) string {
-		source := t.TempDir()
-		connection := fmt.Sprintf(`{"address":"127.0.0.1:%d","tls_required":false}`, []int{h.ports.org0CC, h.ports.org1CC}[org])
-		if err := os.WriteFile(filepath.Join(source, "connection.json"), []byte(connection), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		label := fmt.Sprintf("%s_org%d_revision%d", name, org, revision)
-		out := must("./bin/orchestrator", "lifecycle", "install", "-c", fmt.Sprintf("sampleconfig/admin-org%d.yaml", org), "--host", fmt.Sprintf("127.0.0.1:%d", ports[org]), "--path", source, "--label", label)
-		for _, line := range strings.Split(out, "\n") {
-			if id, ok := strings.CutPrefix(line, "package_id="); ok {
-				return id
+		for _, ns := range rows.Namespaces {
+			for _, row := range ns.Rows {
+				return row, true
 			}
 		}
-		t.Fatal("install returned no package ID")
-		return ""
+		return nil, false
 	}
-	invoke := func(org int, value, expectedOld, version string, sequence int) orchestrator.InvocationResponse {
-		input, _ := json.Marshal(map[string]any{"Function": "compat-v3", "Args": []string{key, value, deleteKey}})
-		// Version is deliberately omitted from every application request.
-		out := must("./bin/client", "invoke", "-c", fmt.Sprintf("sampleconfig/client%s.yaml", []string{"", "-org1"}[org]), "--host", fmt.Sprintf("127.0.0.1:%d", ports[org]), "--namespace", namespace, "-n", name, string(input))
-		var result orchestrator.InvocationResponse
-		if err := json.Unmarshal([]byte(out), &result); err != nil {
+	gateway := h.gatewaySDK(t, 0, 0)
+	contract := gateway.GetNetwork(channelID).GetContract(name + ":" + namespace)
+	before := h.blockHeight(t)
+	unsigned := h.prepareDeployment(t, ctx, first, filepath.Join(dir, "revision-1"))
+	if _, exists := readRegistry(); exists {
+		t.Fatal("install activated an unsubmitted definition")
+	}
+	if _, err := contract.EvaluateWithContext(ctx, "get", gwclient.WithArguments(key)); status.Code(err) != codes.NotFound {
+		t.Fatalf("unsigned deployment was invocable: %v", err)
+	}
+	assertHeightUnchanged(t, h, before)
+	artifactData, _ := os.ReadFile(unsigned)
+	var artifact struct {
+		TxID string          `json:"txID"`
+		Tx   json.RawMessage `json:"tx"`
+	}
+	if err := json.Unmarshal(artifactData, &artifact); err != nil {
+		t.Fatal(err)
+	}
+	native := &applicationpb.Tx{}
+	if err := protojson.Unmarshal(artifact.Tx, native); err != nil || len(native.Endorsements) != 0 || len(native.Metadata) != 0 {
+		t.Fatalf("install did not export unsigned native state: %v", err)
+	}
+	commit1 := h.submitDeployment(t, ctx, h.endorseDeployment(t, ctx, unsigned, filepath.Dir(unsigned)))
+	var evidence []map[string]any
+	checkBlock := func(txID, expectedNamespace string) {
+		t.Helper()
+		statuses, err := query.GetTransactionStatus(ctx, &committerpb.TxStatusQuery{TxIds: []string{txID}})
+		if err != nil || len(statuses.Statuses) != 1 || statuses.Statuses[0].Status != committerpb.Status_COMMITTED {
+			t.Fatalf("native finality missing for %s: %v %v", txID, statuses, err)
+		}
+		ref := statuses.Statuses[0].Ref
+		h.waitForHeight(t, ref.BlockNum+1)
+		conn, err := h.blockQueryConn()
+		if err != nil {
 			t.Fatal(err)
 		}
-		if result.CommitStatus != "COMMITTED" || !result.Submitted || len(result.LifecycleBindings) != 2 || result.ChaincodeEvent == nil || result.ChaincodeEvent.EventName != "compat-v3-event" {
-			t.Fatalf("compat-v3 did not commit with both organizations and its event: %+v", result)
+		defer conn.Close()
+		block, err := committerpb.NewBlockQueryServiceClient(conn).GetBlockByNumber(ctx, &committerpb.BlockNumber{Number: ref.BlockNum})
+		if err != nil {
+			t.Fatal(err)
+		}
+		envelope := &common.Envelope{}
+		if int(ref.TxNum) >= len(block.GetData().GetData()) {
+			t.Fatal("transaction missing from block")
+		}
+		if err := proto.Unmarshal(block.Data.Data[ref.TxNum], envelope); err != nil {
+			t.Fatal(err)
+		}
+		payload, err := protoutil.UnmarshalPayload(envelope.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		header := &common.ChannelHeader{}
+		if err := proto.Unmarshal(payload.Header.ChannelHeader, header); err != nil || header.TxId != txID {
+			t.Fatal("block identity mismatch")
+		}
+		tx := &applicationpb.Tx{}
+		if err := proto.Unmarshal(payload.Data, tx); err != nil {
+			t.Fatal(err)
+		}
+		if len(tx.Namespaces) != 1 || tx.Namespaces[0].NsId != expectedNamespace || len(tx.Endorsements) != 1 || len(tx.Endorsements[0].EndorsementsWithIdentity) != 2 {
+			t.Fatalf("block lacks expected namespace/signatures: %v", tx)
+		}
+		orgs := map[string]bool{}
+		for _, signature := range tx.Endorsements[0].EndorsementsWithIdentity {
+			orgs[signature.Identity.GetMspId()] = true
+		}
+		if !orgs["org-0"] || !orgs["org-1"] {
+			t.Fatal("block lacks both org signatures")
+		}
+		for suffix, message := range map[string]proto.Message{"block": block, "transaction": tx} {
+			data, err := protojson.MarshalOptions{Indent: "  "}.Marshal(message)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%s-%s.json", txID, suffix)), append(data, '\n'), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		evidence = append(evidence, map[string]any{"tx_id": txID, "block_num": ref.BlockNum, "namespace": expectedNamespace, "endorsers": orgs})
+	}
+	checkBlock(artifact.TxID, "0")
+	invokeCustom := func(org, port int, value, previous string, def lifecycle.ChaincodeDefinition) orchestrator.InvocationResponse {
+		t.Helper()
+		input, _ := json.Marshal(map[string]any{"Function": "compat-v3", "Args": []string{key, value, deleted}})
+		cfg := []string{"sampleconfig/client.yaml", "sampleconfig/client-org1.yaml"}[org]
+		output := runInitCommand(t, ctx, h, "./bin/client", "invoke", "-c", cfg, "--host", fmt.Sprintf("127.0.0.1:%d", port), "--namespace", namespace, "-n", name, string(input))
+		var result orchestrator.InvocationResponse
+		if err := json.Unmarshal([]byte(output), &result); err != nil || result.CommitStatus != "COMMITTED" || len(result.LifecycleBindings) != 2 || result.ChaincodeEvent == nil {
+			t.Fatalf("custom invocation did not commit: %s %v", output, err)
 		}
 		for _, binding := range result.LifecycleBindings {
-			if binding.ChaincodeName != name || binding.ChaincodeVersion != version || binding.Sequence != int64(sequence) || binding.Namespace != namespace || binding.PackageID == "" {
-				t.Fatalf("incorrect active revision binding: %+v", binding)
+			if binding.ChaincodeName != name || binding.ChaincodeVersion != def.Version || binding.Sequence != def.Sequence || binding.PackageAddress == "" {
+				t.Fatalf("wrong active runtime binding: %+v", binding)
 			}
 		}
 		var payload map[string]any
 		if err := json.Unmarshal([]byte(result.Payload), &payload); err != nil {
 			t.Fatal(err)
 		}
-		if expectedOld != "" && payload["committed_old_value"] != expectedOld {
-			t.Fatalf("upgrade lost application state: %+v", payload)
+		if previous != "" && payload["committed_old_value"] != previous {
+			t.Fatalf("upgrade lost ledger state: %+v", payload)
 		}
 		h.waitForHeight(t, result.BlockNum+1)
+		checkBlock(result.TxID, namespace)
 		return result
 	}
-	query := func(org int, expected string) {
-		input, _ := json.Marshal(map[string]any{"Function": "get", "Args": []string{key}})
-		out := must("./bin/client", "query", "-c", fmt.Sprintf("sampleconfig/client%s.yaml", []string{"", "-org1"}[org]), "--host", fmt.Sprintf("127.0.0.1:%d", ports[org]), "--namespace", namespace, "-n", name, string(input))
-		if strings.TrimSpace(out) != expected {
-			t.Fatalf("read returned %q, expected %q", out, expected)
-		}
-	}
-	packages := [][]string{make([]string, 2), make([]string, 2)}
-	for org := range 2 {
-		packages[0][org] = install(org, 1)
-		must("./bin/orchestrator", argsFor("approveformyorg", org, "1.0", 1, "--package-id", packages[0][org])...)
-	}
-	commit1 := must("./bin/orchestrator", argsFor("commit", 0, "1.0", 1)...)
-	first := invoke(0, "before-upgrade", "", "1.0", 1)
-	for org := range 2 {
-		query(org, "before-upgrade")
-	}
-	for org := range 2 {
-		packages[1][org] = install(org, 2)
-	}
-	if out, err := command("./bin/orchestrator", argsFor("approveformyorg", 0, "2.0", 1, "--package-id", packages[1][0])...); err == nil {
-		t.Fatalf("version change restarted sequence at 1: %s", out)
-	}
-	must("./bin/orchestrator", argsFor("approveformyorg", 0, "2.0", 2, "--package-id", packages[1][0])...)
-	must("./bin/orchestrator", argsFor("approveformyorg", 1, "mismatched-version", 2, "--package-id", packages[1][1])...)
-	readiness := must("./bin/orchestrator", argsFor("checkcommitreadiness", 0, "2.0", 2)...)
-	if !strings.Contains(readiness, "org-0=true") || !strings.Contains(readiness, "org-1=false") {
-		t.Fatalf("readiness did not compare version properties: %s", readiness)
-	}
-	if out, err := command("./bin/orchestrator", argsFor("commit", 0, "2.0", 2)...); err == nil {
-		t.Fatalf("mismatched approvals committed: %s", out)
-	}
-	// Pending approvals leave the old runtime binding available until commitment.
-	pending := invoke(0, "while-upgrade-pending", "before-upgrade", "1.0", 1)
-	must("./bin/orchestrator", argsFor("approveformyorg", 1, "2.0", 2, "--package-id", packages[1][1])...)
-	commit2 := must("./bin/orchestrator", argsFor("commit", 0, "2.0", 2)...)
-	second := invoke(1, "after-upgrade", "while-upgrade-pending", "2.0", 2)
-	for org := range 2 {
-		query(org, "after-upgrade")
-	}
-	for org := range 2 {
-		must("./bin/orchestrator", argsFor("approveformyorg", org, "2.1", 3, "--package-id", packages[1][org])...)
-	}
-	commit3 := must("./bin/orchestrator", argsFor("commit", 0, "2.1", 3)...)
-	third := invoke(0, "after-third-revision", "after-upgrade", "2.1", 3)
-	for org := range 2 {
-		out := must("./bin/orchestrator", argsFor("querycommitted", org, "", 0)...)
-		if strings.Count(out, "name="+name+"\n") != 1 || !strings.Contains(out, "version=2.1") || !strings.Contains(out, "sequence=3") {
-			t.Fatalf("superseded versions still active: %s", out)
-		}
-		query(org, "after-third-revision")
-	}
-	// A new instance rebuilds only the active revision from the append-only index.
-	newPort := h.ports.unusedOrg1
-	cfg := h.writeOrchestratorConfig(t, t.TempDir(), 0, newPort, h.ports.org0CC, 1, h.ports.org1Orch, "90s", "25s")
-	h.startProcess(t, "orchestrator-hydrated", h.compatDir, filepath.Join(h.root, "runtime", "compatibility_service", "e2e"), nil, "./bin/orchestrator", "-c", cfg, "--log-level", "info:grpc=error")
-	waitForPort(t, newPort)
-	hydrated := must("./bin/orchestrator", "lifecycle", "querycommitted", "-c", "sampleconfig/admin-org0.yaml", "--host", fmt.Sprintf("127.0.0.1:%d", newPort), "-n", name)
-	if strings.Count(hydrated, "name="+name+"\n") != 1 || !strings.Contains(hydrated, "version=2.1") || !strings.Contains(hydrated, "sequence=3") {
-		t.Fatalf("startup restored an old version: %s", hydrated)
-	}
-	conn, err := h.blockQueryConn()
+	custom1 := invokeCustom(0, h.ports.org0Orch, "revision-one", "", first)
+	// Retain a prepared Gateway envelope across the deployment update.
+	staleProposal, err := contract.NewProposal("compat-v3", gwclient.WithArguments(key, "stale-prepared", deleted))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
-	block, err := committerpb.NewBlockQueryServiceClient(conn).GetBlockByNumber(ctx, &committerpb.BlockNumber{Number: third.BlockNum})
+	stale, err := staleProposal.EndorseWithContext(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if int(third.TxNum) >= len(block.GetData().GetData()) {
-		t.Fatal("transaction missing from ordered block")
+	// Exporting the next definition does not activate it. Export a competing
+	// artifact from the same snapshot to prove native ledger-version protection.
+	upgradeUnsigned := h.prepareDeployment(t, ctx, second, filepath.Join(dir, "revision-2"))
+	staleUnsigned := h.prepareDeployment(t, ctx, second, filepath.Join(dir, "competing-revision-2"))
+	invokeCustom(0, h.ports.org0Orch, "pending-upgrade", "revision-one", first)
+	if out, err := h.deploymentCommand(ctx, filepath.Join(h.compatDir, "bin/orchestrator"), "lifecycle", "install", "-c", "fxconfig/admin-org0.yaml", "-n", name, "-v", "2.0", "--sequence", "1", "--output", filepath.Join(dir, "invalid.json")); err == nil {
+		t.Fatalf("version reset sequence: %s", out)
 	}
-	envelope := &common.Envelope{}
-	if err := proto.Unmarshal(block.Data.Data[third.TxNum], envelope); err != nil {
-		t.Fatal(err)
+	commit2 := h.submitDeployment(t, ctx, h.endorseDeployment(t, ctx, upgradeUnsigned, filepath.Dir(upgradeUnsigned)))
+	if _, err := stale.SubmitWithContext(ctx); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("old prepared revision accepted after upgrade: %v", err)
 	}
-	payload, err := protoutil.UnmarshalPayload(envelope.Payload)
+	competing := h.endorseDeployment(t, ctx, staleUnsigned, filepath.Dir(staleUnsigned))
+	rejected, _ := h.deploymentCommand(ctx, filepath.Join(h.root, "bin/fxconfig"), "tx", "submit", competing, "--config", "fxconfig/admin-org0.yaml", "--wait")
+	if !strings.Contains(rejected, "ABORTED_MVCC_CONFLICT") {
+		t.Fatalf("stale deployment dependencies were ignored: %s", rejected)
+	}
+	custom2 := invokeCustom(1, h.ports.org1Orch, "revision-two", "pending-upgrade", second)
+	// Gateway traverses Endorse -> client signature -> Submit -> CommitStatus.
+	proposal, err := contract.NewProposal("compat-v3", gwclient.WithArguments(key, "gateway-value", deleted))
 	if err != nil {
 		t.Fatal(err)
 	}
-	header := &common.ChannelHeader{}
-	if err := proto.Unmarshal(payload.GetHeader().GetChannelHeader(), header); err != nil {
-		t.Fatal(err)
-	}
-	if header.TxId != third.TxID || header.ChannelId != channelID {
-		t.Fatalf("block transaction identity mismatch: %v", header)
-	}
-	native := &applicationpb.Tx{}
-	if err := proto.Unmarshal(payload.Data, native); err != nil {
-		t.Fatal(err)
-	}
-	if len(native.Namespaces) != 1 || native.Namespaces[0].NsId != namespace || len(native.Endorsements) != 1 || len(native.Endorsements[0].EndorsementsWithIdentity) != 2 {
-		t.Fatalf("unexpected block transaction: %v", native)
-	}
-	orgs := map[string]bool{}
-	for _, endorsement := range native.Endorsements[0].EndorsementsWithIdentity {
-		orgs[endorsement.Identity.GetMspId()] = true
-	}
-	if !orgs["org-0"] || !orgs["org-1"] {
-		t.Fatalf("missing organization endorsement: %v", orgs)
-	}
-	for filename, message := range map[string]proto.Message{"block.json": block, "native-transaction.json": native} {
-		data, err := protojson.MarshalOptions{Indent: "  "}.Marshal(message)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, filename), append(data, '\n'), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	evidence := map[string]any{"channel": channelID, "chaincode_name": name, "namespace": namespace, "state_key": key, "package_ids": packages, "commit_1": commit1, "commit_2": commit2, "commit_3": commit3, "revision_1": first, "while_upgrade_pending": pending, "revision_2": second, "revision_3": third, "state_preserved": true, "version_omitted_from_client_requests": true, "startup_hydrated": hydrated, "commands": commands}
-	data, err := json.MarshalIndent(evidence, "", "  ")
+	transaction, err := proposal.EndorseWithContext(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "result.json"), append(data, '\n'), 0o644); err != nil {
+	commit, err := transaction.SubmitWithContext(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("compat-v3 upgrade committed: name=%s versions=1.0/2.0/2.1 sequences=1/2/3 block=%d tx_id=%s evidence=%s", name, third.BlockNum, third.TxID, dir)
+	finality, err := commit.StatusWithContext(ctx)
+	if err != nil || !finality.Successful || finality.Code != peer.TxValidationCode_VALID {
+		t.Fatalf("Gateway did not commit: %+v %v", finality, err)
+	}
+	checkBlock(transaction.TransactionID(), namespace)
+	value, err := contract.EvaluateWithContext(ctx, "get", gwclient.WithArguments(key))
+	if err != nil || string(value) != "gateway-value" {
+		t.Fatalf("Gateway Evaluate: %q %v", value, err)
+	}
+	commit3 := h.deployDefinition(t, ctx, third)
+	h.restartProcess(t, "orchestrator-org0")
+	waitForPort(t, h.ports.org0Orch)
+	h.restartProcess(t, "orchestrator-org1")
+	waitForPort(t, h.ports.org1Orch)
+	recovered := invokeCustom(0, h.ports.org0Orch, "after-restart", "gateway-value", third)
+	// A separate org0 instance with its own identity loads the current registry.
+	port := h.ports.unusedOrg1
+	config := h.writeOrchestratorConfig(t, t.TempDir(), 0, port, h.ports.org0CC, 1, h.ports.org1Orch, "90s", "25s")
+	data, _ := os.ReadFile(config)
+	data = []byte(strings.ReplaceAll(string(data), "orchestrator0.peer-org-0", "orchestrator0b.peer-org-0"))
+	if err := os.WriteFile(config, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	h.startProcess(t, "orchestrator-org0b", h.compatDir, filepath.Join(h.root, "runtime/compatibility_service/e2e"), nil, "./bin/orchestrator", "-c", config, "--log-level", "info:grpc=error")
+	waitForPort(t, port)
+	freshInstance := invokeCustom(0, port, "from-org0b", "after-restart", third)
+	report := map[string]any{"chaincode": name, "shared_namespace": namespace, "versions": []string{"1.0", "2.0", "2.1"}, "sequences": []int{1, 2, 3}, "unsigned_not_active": true, "native_stale_deployment_rejected": rejected, "commits": []string{commit1, commit2, commit3}, "custom": []orchestrator.InvocationResponse{custom1, custom2, recovered, freshInstance}, "gateway": finality, "native_blocks": evidence, "restart_and_new_instance_loaded": true, "state_preserved": true}
+	encoded, _ := json.MarshalIndent(report, "", "  ")
+	if err := os.WriteFile(filepath.Join(dir, "result.json"), append(encoded, '\n'), 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("custom and Gateway committed; latest block=%d tx=%s; native evidence=%s", freshInstance.BlockNum, freshInstance.TxID, dir)
 }

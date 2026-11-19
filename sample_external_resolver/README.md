@@ -31,8 +31,9 @@ pkill -f 'sample-resolver.*127.0.0.1:9300'
 For `CC_resolution`, the resolver returns the org-local CCAAS endpoint and
 the requested sequence. Its default mapping is name `sample`, version `1.0`,
 with any sequence accepted. Use `-name`, `-version`, and `-sequence` to select
-another revision. After upgrading the definition, update `-version` before
-new Orchestrators use this resolver without an installed-package binding.
+another revision. Configure `-version` for the next revision before invoking
+it. Every Orchestrator resolves runtime endpoints through static/dynamic
+configuration; there is no installed-package fallback.
 
 Package IDs are optional: `-org0-package-id` and `-org1-package-id` supply them.
 For example, when those flags are set:

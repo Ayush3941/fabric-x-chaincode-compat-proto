@@ -7,8 +7,8 @@ The chaincode is ordinary Fabric chaincode served through
 `shim.ChaincodeServer`. The compatibility service connects to it through the
 Fabric CCAAS shim protocol.
 
-The module also includes the unchanged Fabric Samples Asset Transfer Basic
-contract. Follow the [root README workflow](../README.md#optional-fabric-samples-asset-transfer)
+The module also includes the unchanged Fabric Samples Asset Transfer Events
+contract. Follow the [root README workflow](../README.md#optional-fabric-samples-asset-transfer-events)
 for its full install-to-block demo and [source notes](asset_transfer/README.md)
 for the upstream revision and API limitations.
 
@@ -54,23 +54,13 @@ compat-v3 key value delete_key
 and writes, delete, composite keys, creator/MSP extraction, signed proposal,
 binding, timestamp, transient data, decorations, string args, and named events.
 
-## Install Inputs
+## Runtime Discovery and Deployment
 
-CCAAS metadata directories live under `cc_go/`:
+Configure organization-local CCaaS endpoints in the Orchestrator's static YAML
+or its discovery resolver. The `cc_go/` folders retain example connection metadata;
+they are not installed into the Orchestrator or included in shared deployments.
 
-```text
-cc_go/org0_sample/   connection metadata for org0 at 127.0.0.1:9999
-cc_go/org1_sample/   connection metadata for org1 at 127.0.0.1:10000
-cc_go/e2e/           connection metadata for e2e test chaincode
-cc_go/org0_asset_transfer/   asset-transfer runtime at 127.0.0.1:10001
-cc_go/org1_asset_transfer/   asset-transfer runtime at 127.0.0.1:10002
-```
-
-Install one of these directories directly into its Orchestrator:
-
-```bash
-../compatibility_service/bin/orchestrator lifecycle install -c ../compatibility_service/sampleconfig/admin-org0.yaml --host 127.0.0.1:9102 --path ./cc_go/org0_sample --label org0_sample_1
-```
-
-The CLI builds the package in memory. It creates no archive file and leaves the
-metadata directory unchanged.
+From the repository root, `orchestrator lifecycle install` exports a shared
+unsigned definition (name, version and sequence). Administrators endorse, merge
+and submit it using `fxconfig`. See the root runbook and
+[deployment documentation](../docs/lifecycle.md) for runnable commands.

@@ -125,7 +125,7 @@ Service finality, and returns the final status.`,
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&isInit, "is-init", false, "Call Init for a committed init-required chaincode definition")
+	cmd.Flags().BoolVar(&isInit, "is-init", false, "Dispatch to shim Init; initialization rules are owned by the application")
 	return cmd
 }
 

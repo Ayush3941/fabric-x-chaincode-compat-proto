@@ -3,7 +3,7 @@ set -euo pipefail
 
 source "$(cd "$(dirname "$0")" && pwd)/common.sh"
 
-NAMESPACE="${NAMESPACE:-0}"
+NAMESPACE="${NAMESPACE:-2}"
 KEY="${KEY:-asset1}"
 VALUE="${VALUE:-value-$(date +%s)}"
 

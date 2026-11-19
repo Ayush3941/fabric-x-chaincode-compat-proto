@@ -3,400 +3,153 @@
 package cli
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"os"
-	"sort"
-	"strconv"
+	"path/filepath"
+	"time"
 
-	"compatibility_service/pkg/config"
 	"compatibility_service/pkg/lifecycle"
-	"github.com/hyperledger/fabric-x-common/common/viperutil"
-	"github.com/hyperledger/fabric-x-sdk/identity"
+	"github.com/hyperledger/fabric-x-common/api/committerpb"
 	"github.com/hyperledger/fabric-x-sdk/network"
 	"github.com/spf13/cobra"
+	"go.yaml.in/yaml/v3"
 )
 
+type tlsConfig struct {
+	Enabled    *bool    `yaml:"enabled"`
+	ClientCert string   `yaml:"clientCert"`
+	ClientKey  string   `yaml:"clientKey"`
+	RootCerts  []string `yaml:"rootCerts"`
+	ServerName string   `yaml:"serverName"`
+}
+
+// clientConfig reads the public fxconfig YAML shape. MSP/orderer/notification
+// settings remain available to fxconfig; unsigned preparation uses only reads.
 type clientConfig struct {
-	ChannelID    string                 `mapstructure:"channel-id"`
-	Protocol     string                 `mapstructure:"protocol"`
-	Identity     *config.IdentityConfig `mapstructure:"identity"`
-	Orchestrator *config.ClientConfig   `mapstructure:"orchestrator"`
+	TLS     tlsConfig `yaml:"tls"`
+	Orderer struct {
+		Channel string `yaml:"channel"`
+	} `yaml:"orderer"`
+	Queries struct {
+		Address           string        `yaml:"address"`
+		ConnectionTimeout time.Duration `yaml:"connectionTimeout"`
+		TLS               *tlsConfig    `yaml:"tls"`
+	} `yaml:"queries"`
 }
 
-// NewCommand returns the lifecycle command tree.
 func NewCommand() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "lifecycle",
-		Short: "Manage compatibility-layer chaincode lifecycle",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			return cmd.Help()
-		},
-	}
-	cmd.PersistentFlags().StringP("config", "c", "", "Path to lifecycle client configuration file")
-	cmd.PersistentFlags().String("host", "", "Target orchestrator host:port")
+	cmd := &cobra.Command{Use: "lifecycle", Short: "Prepare a chaincode deployment for fxconfig endorsement and submission", Args: cobra.NoArgs}
+	cmd.RunE = func(cmd *cobra.Command, _ []string) error { return cmd.Help() }
+	cmd.PersistentFlags().StringP("config", "c", "", "Path to the fxconfig YAML used for deployment reads and later endorsement/submission")
 	cmd.AddCommand(newInstallCommand())
-	cmd.AddCommand(newQueryInstalledCommand())
-	cmd.AddCommand(newApproveForMyOrgCommand())
-	cmd.AddCommand(newCheckCommitReadinessCommand())
-	cmd.AddCommand(newCommitCommand())
-	cmd.AddCommand(newQueryCommittedCommand())
 	return cmd
 }
-
 func newInstallCommand() *cobra.Command {
-	var opts lifecycle.PackageOptions
-	cmd := &cobra.Command{
-		Use:   "install --path DIRECTORY",
-		Short: "Install external chaincode connection metadata from a local directory",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			pkg, err := lifecycle.BuildExternalChaincodePackage(opts)
-			if err != nil {
-				return fmt.Errorf("build install package: %w", err)
-			}
-			client, closeClient, signer, err := lifecycleClient(cmd)
-			if err != nil {
-				return err
-			}
-			defer closeClient()
-
-			req, err := client.SignRequest(signer, lifecycle.InstallRequest{Package: pkg.PackageTGZ})
-			if err != nil {
-				return err
-			}
-			res, err := client.Install(cmd.Context(), req)
-			if err != nil {
-				return fmt.Errorf("install package: %w", err)
-			}
-			printPackage(cmd.OutOrStdout(), res.Package)
-			return nil
-		},
-	}
-	cmd.Flags().StringVar(&opts.SourceDir, "path", "", "Local directory containing connection.json and metadata.json")
-	cmd.Flags().StringVar(&opts.Label, "label", "", "Override the package label without modifying metadata.json")
-	cmd.MarkFlagRequired("path") //nolint:errcheck
-	return cmd
-}
-
-func newQueryInstalledCommand() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "queryinstalled",
-		Short: "List packages installed in a running orchestrator",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			client, closeClient, signer, err := lifecycleClient(cmd)
-			if err != nil {
-				return err
-			}
-			defer closeClient()
-
-			req, err := client.SignRequest(signer, lifecycle.QueryInstalledRequest{})
-			if err != nil {
-				return err
-			}
-			res, err := client.QueryInstalled(cmd.Context(), req)
-			if err != nil {
-				return fmt.Errorf("query installed packages: %w", err)
-			}
-			if len(res.Packages) == 0 {
-				fmt.Fprintln(os.Stdout, "installed_packages=0")
-				return nil
-			}
-			for i, pkg := range res.Packages {
-				if i > 0 {
-					fmt.Fprintln(os.Stdout)
-				}
-				printPackageSummary(os.Stdout, pkg)
-			}
-			return nil
-		},
-	}
-	return cmd
-}
-
-func newApproveForMyOrgCommand() *cobra.Command {
 	var def lifecycle.ChaincodeDefinition
-	var packageID string
-	cmd := &cobra.Command{
-		Use:   "approveformyorg",
-		Short: "Approve a chaincode definition for this organization",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			client, closeClient, signer, err := lifecycleClient(cmd)
-			if err != nil {
-				return err
-			}
-			defer closeClient()
-
-			req, err := client.SignRequest(signer, lifecycle.ApproveForMyOrgRequest{
-				Definition: def,
-				PackageID:  packageID,
-			})
-			if err != nil {
-				return err
-			}
-			res, err := client.ApproveForMyOrg(cmd.Context(), req)
-			if err != nil {
-				return fmt.Errorf("approve for my org: %w", err)
-			}
-			printApproval(os.Stdout, res.Approval)
-			return nil
-		},
+	var namespace, output string
+	cmd := &cobra.Command{Use: "install -n NAME -v VERSION --sequence N --output FILE", Short: "Generate one unsigned native deployment artifact; do not submit or activate it", Args: cobra.NoArgs}
+	cmd.Flags().StringVarP(&def.Name, "name", "n", "", "Logical chaincode name")
+	cmd.Flags().StringVarP(&def.Version, "version", "v", "", "Descriptive version of the new definition")
+	cmd.Flags().Int64Var(&def.Sequence, "sequence", 1, "Definition revision; starts at 1 and advances by one")
+	cmd.Flags().StringVar(&namespace, "deployment-namespace", lifecycle.DefaultLedgerNamespace, "Fabric-X namespace holding administrator-governed definitions")
+	cmd.Flags().StringVar(&output, "output", "", "Unsigned fxconfig-compatible JSON artifact")
+	for _, flag := range []string{"name", "version", "output"} {
+		_ = cmd.MarkFlagRequired(flag)
 	}
-	addDefinitionFlags(cmd, &def)
-	cmd.Flags().StringVar(&packageID, "package-id", "", "Installed package ID to approve")
-	cmd.MarkFlagRequired("package-id") //nolint:errcheck
-	return cmd
-}
-
-func newCheckCommitReadinessCommand() *cobra.Command {
-	var def lifecycle.ChaincodeDefinition
-	cmd := &cobra.Command{
-		Use:   "checkcommitreadiness",
-		Short: "Check whether configured organizations approved a definition",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			client, closeClient, signer, err := lifecycleClient(cmd)
-			if err != nil {
-				return err
-			}
-			defer closeClient()
-
-			req, err := client.SignRequest(signer, lifecycle.CheckCommitReadinessRequest{Definition: def})
-			if err != nil {
-				return err
-			}
-			res, err := client.CheckCommitReadiness(cmd.Context(), req)
-			if err != nil {
-				return fmt.Errorf("check commit readiness: %w", err)
-			}
-			printApprovals(os.Stdout, res.Approvals)
-			return nil
-		},
-	}
-	addDefinitionFlags(cmd, &def)
-	return cmd
-}
-
-func newCommitCommand() *cobra.Command {
-	var def lifecycle.ChaincodeDefinition
-	cmd := &cobra.Command{
-		Use:   "commit",
-		Short: "Commit a chaincode definition into orchestrator lifecycle state",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			client, closeClient, signer, err := lifecycleClient(cmd)
-			if err != nil {
-				return err
-			}
-			defer closeClient()
-
-			req, err := client.SignRequest(signer, lifecycle.CommitRequest{Definition: def})
-			if err != nil {
-				return err
-			}
-			res, err := client.Commit(cmd.Context(), req)
-			if err != nil {
-				return fmt.Errorf("commit definition: %w", err)
-			}
-			printCommitted(os.Stdout, res.Definition)
-			if res.Ledger.TxID != "" {
-				fmt.Fprintln(os.Stdout)
-				printLedgerCommit(os.Stdout, res.Ledger)
-			}
-			if len(res.Approvals) > 0 {
-				fmt.Fprintln(os.Stdout)
-				printApprovals(os.Stdout, res.Approvals)
-			}
-			return nil
-		},
-	}
-	addDefinitionFlags(cmd, &def)
-	return cmd
-}
-
-func newQueryCommittedCommand() *cobra.Command {
-	var name, version string
-	cmd := &cobra.Command{
-		Use:   "querycommitted",
-		Short: "Query committed chaincode definitions",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			client, closeClient, signer, err := lifecycleClient(cmd)
-			if err != nil {
-				return err
-			}
-			defer closeClient()
-
-			req, err := client.SignRequest(signer, lifecycle.QueryCommittedRequest{
-				Name:    name,
-				Version: version,
-			})
-			if err != nil {
-				return err
-			}
-			res, err := client.QueryCommitted(cmd.Context(), req)
-			if err != nil {
-				return fmt.Errorf("query committed definitions: %w", err)
-			}
-			if len(res.Definitions) == 0 {
-				fmt.Fprintln(os.Stdout, "committed_definitions=0")
-				return nil
-			}
-			for i, committed := range res.Definitions {
-				if i > 0 {
-					fmt.Fprintln(os.Stdout)
-				}
-				printCommitted(os.Stdout, committed)
-			}
-			return nil
-		},
-	}
-	cmd.Flags().StringVarP(&name, "name", "n", "", "Chaincode name")
-	cmd.Flags().StringVarP(&version, "version", "v", "", "Chaincode version")
-	return cmd
-}
-
-func addDefinitionFlags(cmd *cobra.Command, def *lifecycle.ChaincodeDefinition) {
-	cmd.Flags().StringVarP(&def.Name, "name", "n", "", "Chaincode name")
-	cmd.Flags().StringVarP(&def.Version, "version", "v", "", "Chaincode version")
-	cmd.Flags().Int64Var(&def.Sequence, "sequence", 0, "Definition sequence")
-	cmd.Flags().BoolVar(&def.InitRequired, "init-required", false, "Whether Init is required")
-	cmd.MarkFlagRequired("name")     //nolint:errcheck
-	cmd.MarkFlagRequired("version")  //nolint:errcheck
-	cmd.MarkFlagRequired("sequence") //nolint:errcheck
-}
-
-func lifecycleClient(cmd *cobra.Command) (*lifecycle.Client, func(), identity.Signer, error) {
-	cfg, err := loadClientConfig(cmd)
-	if err != nil {
-		return nil, nil, identity.Signer{}, err
-	}
-	signer, err := identity.SignerFromMSP(cfg.Identity.MSPDir, cfg.Identity.MspID)
-	if err != nil {
-		return nil, nil, identity.Signer{}, fmt.Errorf("load identity: %w", err)
-	}
-	peer, err := network.NewPeer(cfg.Orchestrator.ToPeerConf())
-	if err != nil {
-		return nil, nil, identity.Signer{}, fmt.Errorf("connect orchestrator: %w", err)
-	}
-	closeClient := func() {
-		peer.Close() //nolint:errcheck
-	}
-	return lifecycle.NewClient(peer.Connection(), cfg.ChannelID), closeClient, signer, nil
-}
-
-func loadClientConfig(cmd *cobra.Command) (clientConfig, error) {
-	configFile, _ := cmd.Flags().GetString("config")
-	if configFile == "" {
-		return clientConfig{}, fmt.Errorf("config is required")
-	}
-	f, err := os.Open(configFile)
-	if err != nil {
-		return clientConfig{}, fmt.Errorf("open config: %w", err)
-	}
-	defer f.Close() //nolint:errcheck
-
-	parser := viperutil.New()
-	if err := parser.ReadConfig(f); err != nil {
-		return clientConfig{}, fmt.Errorf("read config: %w", err)
-	}
-	var cfg clientConfig
-	if err := parser.EnhancedExactUnmarshal(&cfg); err != nil {
-		return clientConfig{}, fmt.Errorf("invalid config: %w", err)
-	}
-	if cfg.ChannelID == "" {
-		return clientConfig{}, fmt.Errorf("channel-id is required")
-	}
-	if cfg.Identity == nil {
-		return clientConfig{}, fmt.Errorf("identity is required")
-	}
-	host, _ := cmd.Flags().GetString("host")
-	if host != "" {
-		endpoint, err := parseHostEndpoint(host)
+	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		file, _ := cmd.Flags().GetString("config")
+		cfg, peerCfg, err := loadClientConfig(file)
 		if err != nil {
-			return clientConfig{}, err
+			return err
 		}
-		if cfg.Orchestrator == nil {
-			cfg.Orchestrator = &config.ClientConfig{}
+		timeout := cfg.Queries.ConnectionTimeout
+		if timeout <= 0 {
+			timeout = 30 * time.Second
 		}
-		cfg.Orchestrator.Endpoint = endpoint
+		ctx, cancel := context.WithTimeout(cmd.Context(), timeout)
+		defer cancel()
+		peer, err := network.NewPeer(peerCfg)
+		if err != nil {
+			return fmt.Errorf("connect query service: %w", err)
+		}
+		defer peer.Close() //nolint:errcheck
+		artifact, err := lifecycle.PrepareDeployment(ctx, committerpb.NewQueryServiceClient(peer.Connection()), cfg.Orderer.Channel, namespace, def)
+		if err != nil {
+			return fmt.Errorf("prepare deployment: %w", err)
+		}
+		data, err := json.MarshalIndent(artifact, "", "  ")
+		if err != nil {
+			return err
+		}
+		data = append(data, '\n')
+		if err := os.MkdirAll(filepath.Dir(output), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(output, data, 0o644); err != nil {
+			return fmt.Errorf("write deployment artifact: %w", err)
+		}
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(struct {
+			TxID       string                        `json:"tx_id"`
+			Unsigned   bool                          `json:"unsigned"`
+			Submitted  bool                          `json:"submitted"`
+			Namespace  string                        `json:"namespace"`
+			Definition lifecycle.ChaincodeDefinition `json:"definition"`
+			Output     string                        `json:"output"`
+		}{artifact.TxID, true, false, namespace, def, output})
 	}
-	if cfg.Orchestrator == nil || cfg.Orchestrator.Endpoint == nil {
-		return clientConfig{}, fmt.Errorf("host is required")
-	}
-	return cfg, nil
+	return cmd
 }
-
-func parseHostEndpoint(value string) (*config.Endpoint, error) {
-	host, portValue, err := net.SplitHostPort(value)
+func loadClientConfig(file string) (clientConfig, network.PeerConf, error) {
+	var cfg clientConfig
+	if file == "" {
+		return cfg, network.PeerConf{}, fmt.Errorf("config is required")
+	}
+	data, err := os.ReadFile(file)
 	if err != nil {
-		return nil, fmt.Errorf("invalid host %q: expected host:port", value)
+		return cfg, network.PeerConf{}, fmt.Errorf("read fxconfig configuration: %w", err)
 	}
-	port, err := strconv.Atoi(portValue)
-	if err != nil {
-		return nil, fmt.Errorf("invalid host %q: port must be numeric", value)
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return cfg, network.PeerConf{}, fmt.Errorf("invalid fxconfig configuration: %w", err)
 	}
-	if host == "" || port <= 0 {
-		return nil, fmt.Errorf("invalid host %q: expected host:port", value)
+	if cfg.Orderer.Channel == "" {
+		return cfg, network.PeerConf{}, fmt.Errorf("orderer.channel is required")
 	}
-	return &config.Endpoint{Host: host, Port: port}, nil
-}
-
-func printPackage(w io.Writer, pkg lifecycle.InstalledPackage) {
-	fmt.Fprintf(w, "package_id=%s\n", pkg.PackageID)
-	fmt.Fprintf(w, "label=%s\n", pkg.Label)
-	fmt.Fprintf(w, "type=%s\n", pkg.Type)
-	fmt.Fprintf(w, "address=%s\n", pkg.Address)
-	fmt.Fprintf(w, "installed_by_msp=%s\n", pkg.InstalledByMSP)
-	fmt.Fprintf(w, "installed_at=%s\n", pkg.InstalledAt)
-}
-
-func printPackageSummary(w io.Writer, pkg lifecycle.InstalledPackageSummary) {
-	fmt.Fprintf(w, "package_id=%s\n", pkg.PackageID)
-	fmt.Fprintf(w, "label=%s\n", pkg.Label)
-}
-
-func printApproval(w io.Writer, approval lifecycle.ApprovedDefinition) {
-	printDefinition(w, approval.Definition)
-	fmt.Fprintf(w, "package_id=%s\n", approval.PackageID)
-	fmt.Fprintf(w, "package_address=%s\n", approval.PackageAddress)
-	fmt.Fprintf(w, "approving_msp=%s\n", approval.ApprovingMSP)
-	fmt.Fprintf(w, "approved_at=%s\n", approval.ApprovedAt)
-}
-
-func printCommitted(w io.Writer, committed lifecycle.CommittedDefinition) {
-	printDefinition(w, committed.Definition)
-	fmt.Fprintf(w, "initialized=%t\n", committed.Initialized)
-	fmt.Fprintf(w, "committed_at=%s\n", committed.CommittedAt)
-}
-
-func printLedgerCommit(w io.Writer, ledger lifecycle.LedgerCommitResult) {
-	fmt.Fprintf(w, "ledger_tx_id=%s\n", ledger.TxID)
-	fmt.Fprintf(w, "ledger_status=%s\n", ledger.Status)
-	fmt.Fprintf(w, "ledger_block_num=%d\n", ledger.BlockNum)
-	fmt.Fprintf(w, "ledger_tx_num=%d\n", ledger.TxNum)
-	fmt.Fprintf(w, "ledger_namespace=%s\n", ledger.Namespace)
-	fmt.Fprintf(w, "ledger_key=%s\n", ledger.Key)
-}
-
-func printDefinition(w io.Writer, def lifecycle.ChaincodeDefinition) {
-	fmt.Fprintf(w, "name=%s\n", def.Name)
-	fmt.Fprintf(w, "version=%s\n", def.Version)
-	fmt.Fprintf(w, "sequence=%d\n", def.Sequence)
-	fmt.Fprintf(w, "init_required=%t\n", def.InitRequired)
-}
-
-func printApprovals(w io.Writer, approvals map[string]bool) {
-	keys := make([]string, 0, len(approvals))
-	for key := range approvals {
-		keys = append(keys, key)
+	if _, _, err := net.SplitHostPort(cfg.Queries.Address); err != nil {
+		return cfg, network.PeerConf{}, fmt.Errorf("queries.address must be host:port: %w", err)
 	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		fmt.Fprintf(w, "%s=%t\n", key, approvals[key])
+	if cfg.Queries.ConnectionTimeout < 0 {
+		return cfg, network.PeerConf{}, fmt.Errorf("queries.connectionTimeout cannot be negative")
 	}
+	tls := cfg.TLS
+	if override := cfg.Queries.TLS; override != nil {
+		if override.Enabled != nil {
+			tls.Enabled = override.Enabled
+		}
+		if override.ClientCert != "" {
+			tls.ClientCert = override.ClientCert
+		}
+		if override.ClientKey != "" {
+			tls.ClientKey = override.ClientKey
+		}
+		if override.RootCerts != nil {
+			tls.RootCerts = override.RootCerts
+		}
+		if override.ServerName != "" {
+			tls.ServerName = override.ServerName
+		}
+	}
+	netTLS := network.TLSConfig{Mode: "none"}
+	if tls.Enabled != nil && *tls.Enabled {
+		netTLS = network.TLSConfig{Mode: "tls", CertPath: tls.ClientCert, KeyPath: tls.ClientKey, CACertPaths: tls.RootCerts, ServerName: tls.ServerName}
+		if tls.ClientCert != "" || tls.ClientKey != "" {
+			if tls.ClientCert == "" || tls.ClientKey == "" {
+				return cfg, network.PeerConf{}, fmt.Errorf("both TLS clientCert and clientKey are required")
+			}
+			netTLS.Mode = "mtls"
+		}
+	}
+	return cfg, network.PeerConf{Address: cfg.Queries.Address, TLS: netTLS}, nil
 }

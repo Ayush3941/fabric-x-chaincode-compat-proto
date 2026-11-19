@@ -96,10 +96,14 @@ create_namespace() {
 
 if [ -n "${NAMESPACE:-}" ] || [ -n "${POLICY:-}" ]; then
   namespace="${NAMESPACE:-0}"
-  policy="${POLICY:-OR('org-0.member')}"
+  if [ "${namespace}" = "0" ]; then
+    policy="${POLICY:-AND('org-0.admin','org-1.admin')}"
+  else
+    policy="${POLICY:-AND('org-0.member','org-1.member')}"
+  fi
   create_namespace "${namespace}" "${policy}"
 else
-  create_namespace "0" "OR('org-0.member')"
+  create_namespace "0" "AND('org-0.admin','org-1.admin')"
   create_namespace "1" "AND('org-0.member','org-1.member')"
   create_namespace "2" "threshold:${THRESHOLD_POLICY_CERT}"
 fi

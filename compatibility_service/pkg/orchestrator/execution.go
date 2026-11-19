@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"compatibility_service/pkg/helper"
-	"compatibility_service/pkg/lifecycle"
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric-protos-go-apiv2/gateway"
 	"github.com/hyperledger/fabric-protos-go-apiv2/orderer"
@@ -40,13 +39,12 @@ type helperExecutionResult struct {
 }
 
 // endorsedInvocation contains simulation results only. Callers own submission,
-// transaction tracking, and any lifecycle update after a confirmed commit.
+// transaction tracking, and finality observation.
 type endorsedInvocation struct {
-	Request        InvocationRequest
-	Local          helperExecutionResult
-	Remote         []helperExecutionResult
-	Endorsement    sdk.Endorsement
-	InitDefinition *lifecycle.ChaincodeDefinition
+	Request     InvocationRequest
+	Local       helperExecutionResult
+	Remote      []helperExecutionResult
+	Endorsement sdk.Endorsement
 }
 
 // endorseInvocation is shared by custom Invoke and Gateway Endorse. Each
@@ -61,10 +59,6 @@ func (s *Service) endorseInvocation(ctx context.Context, req InvocationRequest) 
 		return result, err
 	}
 	result.Request = req
-	result.InitDefinition, err = s.validateInitState(ctx, req, namespace, GRPCOperationEndorse)
-	if err != nil {
-		return result, status.Error(codes.FailedPrecondition, err.Error())
-	}
 	policy, err := s.resolveNamespacePolicy(ctx, namespace)
 	if err != nil {
 		return result, fmt.Errorf("resolve namespace policy: %w", err)
@@ -360,7 +354,6 @@ func (s *Service) submitAndWaitFinality(
 	out InvocationResponse,
 	txID string,
 	record *idempotencyRecord,
-	afterCommit func(context.Context) error,
 ) (InvocationResponse, error) {
 	if record == nil {
 		return out, errors.New("submission requires an idempotency record")
@@ -377,7 +370,7 @@ func (s *Service) submitAndWaitFinality(
 		s.logger.Warnf("tx=%s notification subscription unavailable; submitted status will be refreshed on a later invoke: %s", txID, err)
 	}
 	defer finality.Cancel()
-	out, err = s.submitTransaction(ctx, end, out, txID, record, afterCommit)
+	out, err = s.submitTransaction(ctx, end, out, txID, record)
 	if err != nil {
 		return out, err
 	}
@@ -403,7 +396,7 @@ func (s *Service) submitAndWaitFinality(
 
 // submitTransaction is the shared ordering stage. Custom Invoke surrounds it
 // with a finality subscription; Gateway Submit returns after this stage alone.
-func (s *Service) submitTransaction(ctx context.Context, end sdk.Endorsement, out InvocationResponse, txID string, record *idempotencyRecord, afterCommit func(context.Context) error) (InvocationResponse, error) {
+func (s *Service) submitTransaction(ctx context.Context, end sdk.Endorsement, out InvocationResponse, txID string, record *idempotencyRecord) (InvocationResponse, error) {
 	if record == nil || s.submitter == nil {
 		return out, errors.New("submission requires a transaction record and ordering client")
 	}
@@ -418,13 +411,13 @@ func (s *Service) submitTransaction(ctx context.Context, end sdk.Endorsement, ou
 			// Preserve it for lazy reconciliation and never automatically resend it.
 			out.Submitted = true
 			out.FinalityPending = true
-			s.idempotency.markSubmission(record, out, end, afterCommit, err)
+			s.idempotency.markSubmission(record, out, end, err)
 		}
 		return out, fmt.Errorf("submit failed: %w", err)
 	}
 	out.Submitted = true
 	out.FinalityPending = true
-	s.idempotency.markSubmitted(record, out, end, afterCommit)
+	s.idempotency.markSubmitted(record, out, end)
 	s.logger.Infof("tx=%s submitted", txID)
 	return out, nil
 }
@@ -581,7 +574,6 @@ func (s *Service) triggerReconciliation() {
 		passCtx, cancel := context.WithTimeout(ctx, min(5*time.Second, s.cfg.finalityTimeout()))
 		defer cancel()
 		s.reconcilePendingBefore(passCtx, cutoff)
-		s.reconcileLifecyclePending(passCtx)
 	}()
 }
 
@@ -640,7 +632,7 @@ func (s *Service) reconcilePendingBefore(ctx context.Context, cutoff time.Time) 
 
 // recordFinality records the outcome without returning a client response.
 // It never reexecutes or resubmits that transaction.
-func (s *Service) recordFinality(ctx context.Context, record *idempotencyRecord, status *committerpb.TxStatus) error {
+func (s *Service) recordFinality(_ context.Context, record *idempotencyRecord, status *committerpb.TxStatus) error {
 	pending, ok := s.idempotency.pending(record)
 	if !ok {
 		return nil
@@ -649,22 +641,16 @@ func (s *Service) recordFinality(ctx context.Context, record *idempotencyRecord,
 	if !isFinalStatus(out.TxID, status) {
 		return nil
 	}
-	var err error
 	out.CommitStatus = status.Status.String()
 	out.BlockNum = status.Ref.GetBlockNum()
 	out.TxNum = status.Ref.GetTxNum()
 	out.FinalityPending = false
 	if status.Status == committerpb.Status_COMMITTED {
 		out.ChaincodeEvent = pending.Event
-		if pending.AfterCommit != nil {
-			// The callback first registers small pending lifecycle work, even if
-			// this request just expired. The finished application record can go.
-			err = pending.AfterCommit(ctx)
-		}
 	}
 	s.logger.Infof("tx=%s finality status=%s block=%d txnum=%d", out.TxID, out.CommitStatus, out.BlockNum, out.TxNum)
-	s.idempotency.confirmFinality(record, out, err)
-	return err
+	s.idempotency.confirmFinality(record, out, nil)
+	return nil
 }
 
 func isFinalStatus(txID string, status *committerpb.TxStatus) bool {
@@ -910,9 +896,6 @@ func (s *Service) evaluate(ctx context.Context, req InvocationRequest) (helperEx
 	req, err = s.selectLifecycleDefinition(ctx, req)
 	if err != nil {
 		return helperExecutionResult{}, err
-	}
-	if _, err := s.validateInitState(ctx, req, namespace, GRPCOperationQuery); err != nil {
-		return helperExecutionResult{}, status.Error(codes.FailedPrecondition, err.Error())
 	}
 	policy, err := s.resolveNamespacePolicy(ctx, namespace)
 	if err != nil {

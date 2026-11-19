@@ -62,7 +62,7 @@ func TestIdempotencyStoreNeverAccumulatesTerminalHistory(t *testing.T) {
 		if i%2 == 0 {
 			store.complete(record, InvocationResponse{TxID: "never-sent"}, errors.New("execution failed"))
 		} else {
-			store.markSubmitted(record, InvocationResponse{TxID: "sent", Submitted: true}, sdk.Endorsement{}, nil)
+			store.markSubmitted(record, InvocationResponse{TxID: "sent", Submitted: true}, sdk.Endorsement{})
 			store.complete(record, InvocationResponse{}, context.DeadlineExceeded)
 			if len(store.records) != 1 {
 				t.Fatal("unknown finality was discarded")
